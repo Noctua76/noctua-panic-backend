@@ -43,10 +43,12 @@ function deriveHistory(source, releases) {
     const next = validateSnapshot(release.snapshot, Object.keys(state));
     for (const id of Object.keys(state)) {
       if (equal(state[id], next[id])) continue;
-      const actorVerified = Number.isSafeInteger(release.status_actor_id) && release.status_actor_id > 0 && /^[a-zA-Z0-9][a-zA-Z0-9\[\]-]{0,80}$/.test(release.status_actor_login || '');
+      const publisherVerified = Number.isSafeInteger(release.status_actor_id) && release.status_actor_id > 0 && /^[a-zA-Z0-9][a-zA-Z0-9\[\]-]{0,80}$/.test(release.status_actor_login || '');
+      const actorVerified = publisherVerified && release.status_actor_id === source.botId && release.status_actor_login === (source.botId === 68434857 ? 'railway-app[bot]' : 'github-actions[bot]');
       const event = { parameter_id: id, change_kind: state[id].value === next[id].value ? 'behavior_changed' : typeof next[id].value === 'boolean' ? (next[id].value ? 'implementation_added' : 'implementation_removed') : 'value_changed', previous_value: state[id], new_value: next[id], last_changed_at: release.at,
-        time_basis: 'successful_deployment_observed_at', changed_by: actorVerified ? `GitHub deployment status publisher: ${release.status_actor_login}` : null,
-        actor_type: actorVerified ? 'deployment_status_publisher' : 'unknown', actor_verified: actorVerified,
+        time_basis: 'successful_deployment_observed_at', changed_by: actorVerified ? (source.botId === 68434857 ? 'Railway deployment automation' : 'GitHub Pages deployment automation') : null,
+        status_publisher: publisherVerified ? { id: release.status_actor_id, login: release.status_actor_login, role: 'github_deployment_status_publisher' } : null,
+        actor_type: actorVerified ? 'deployment_automation' : 'unknown', actor_verified: actorVerified,
         source_repository: source.repo, commit_sha: release.sha, release_reference: { deployment_id: release.deployment_id || release.id, status_id: release.id, environment: source.environment } };
       event.event_id = crypto.createHash('sha256').update(JSON.stringify([source.repo, release.id, id, state[id], next[id]])).digest('hex');
       parameters[id] = { status: 'verified_change', ...event, current: next[id], events: [...parameters[id].events, event] };

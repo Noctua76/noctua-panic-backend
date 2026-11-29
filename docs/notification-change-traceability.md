@@ -20,7 +20,7 @@ The Stage 1 accepted release is a **known-value checkpoint**, not six fabricated
 
 Those deployment dates are deliberately NOT assigned to parameter `Last changed`. Historical source evidence identifies code changes but does not independently establish their production activation times or responsible people. Until a verified post-checkpoint parameter transition exists, `Last changed` and `Changed by` remain Unknown. Git author, committer, deployment requester, status publisher, approver and Owner are different roles.
 
-Future `Changed by` identifies the **GitHub deployment status publisher** obtained from the API's creator ID/login. It does not claim that identity authored, approved or personally operated the release. Source authorship and business approval remain Unknown unless separately evidenced. The timestamp means successful deployment **observed at**, not an exact all-instance cutover or code-author time.
+Future `Changed by` identifies a **deployment automation mechanism** only when the status publisher matches the pinned GitHub App bot identity for that source. The publisher ID/login is recorded separately with its exact role. A human publisher (including Noctua76) is NOT inferred to be the change actor: Changed by stays Unknown. No author, approver, personal operator or Owner is inferred. GitHub Pages currently publishes statuses under a user account; those records do not verify a change actor by themselves. The timestamp means successful deployment **observed at**, not an exact all-instance cutover or code-author time.
 
 ## Failure boundaries and retention
 

@@ -11,7 +11,7 @@ test('semantic ledger: baseline is not an invented change; equal releases and re
   const p = deriveHistory(source, events)[id];
   assert.equal(p.events.length,2);assert.equal(p.events[0].previous_value.value,15);assert.equal(p.events[0].new_value.value,16);
   assert.equal(p.events[1].previous_value.value,16);assert.equal(p.current.value,15);assert.equal(p.release_reference.deployment_id,104);
-  assert.notEqual(p.events[0].event_id,p.events[1].event_id);assert.equal(p.changed_by,'GitHub deployment status publisher: railway-app[bot]');
+  assert.notEqual(p.events[0].event_id,p.events[1].event_id);assert.equal(p.changed_by,'Railway deployment automation');assert.equal(p.status_publisher.login,'railway-app[bot]');
   assert.deepEqual(deriveHistory(source, [...events].reverse()),deriveHistory(source, events));
 });
 test('source semantic revision changes are distinct; unknown actor is never invented from commit/deployment authors', () => {
@@ -68,4 +68,9 @@ test('history unavailable, malformed metadata, deadline and missing seed fail cl
     assert.equal(service.read(values).parameters[id].last_changed_at,null);
     await service.settle();assert.equal(service.read(values).status,'unavailable');
   }
+});
+
+test('a verified human status publisher is not inferred to be the change actor',()=>{
+ const p=deriveHistory(source,[release(1,16,{status_actor_id:217035723,status_actor_login:'Noctua76'})])[id];
+ assert.equal(p.changed_by,null);assert.equal(p.actor_verified,false);assert.equal(p.status_publisher.login,'Noctua76');
 });
