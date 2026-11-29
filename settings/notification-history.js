@@ -1,6 +1,7 @@
 // Read-only projection of existing GitHub production deployment records.
 // No database, provider dispatch, identity attribution, mutation or executable source evaluation.
 const crypto = require('node:crypto');
+const historicalTiming = require('./notification-history-baseline.json');
 const backendParameters = {
   'guard.patrol_reminders': { value: true, behavior_revision: 'backend-patrol-push-v1' },
   'guard.patrol_reminder_minutes': { value: 15, behavior_revision: 'minutes-before-schedule' },
@@ -33,6 +34,15 @@ function unknown(reason = 'metadata_unavailable') { return { status: reason, las
 function deriveHistory(source, releases) {
   let state = validateSnapshot({ version: 1, parameters: source.seed }, Object.keys(source.seed));
   const parameters = Object.fromEntries(Object.keys(state).map(id => [id, { ...unknown('historical_activation_unknown'), current: state[id], source_repository: source.repo, commit_sha: source.seedSha, events: [] }]));
+  if (source.repo === historicalTiming.source_repository) {
+    for (const [id, value] of Object.entries(historicalTiming.parameters)) {
+      if (!state[id] || state[id].value !== value) continue;
+      const { parameters: _parameters, ...provenance } = historicalTiming;
+      const event = { ...provenance, parameter_id: id, new_value: state[id] };
+      event.event_id = crypto.createHash('sha256').update(JSON.stringify([source.repo, provenance.release_reference.status_id, id])).digest('hex');
+      parameters[id] = { status: 'verified_change', ...event, current: state[id], events: [event] };
+    }
+  }
   const seen = new Set(); let previousTime = -Infinity;
   for (const release of [...releases].sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.id - b.id)) {
     if (!Number.isSafeInteger(release.id) || !date(release.at) || !sha(release.sha) || release.environment !== source.environment) throw Error('INVALID_RELEASE');

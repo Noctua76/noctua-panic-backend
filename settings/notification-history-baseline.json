@@ -1,0 +1,33 @@
+{
+  "source_repository": "Noctua76/noctua-panic-backend",
+  "commit_sha": "24577be7412b0c1ff4e1cd6c34ca2ecf47a3b766",
+  "last_changed_at": "2026-09-17T21:15:44Z",
+  "time_basis": "successful_deployment_observed_at",
+  "changed_by": "Railway deployment automation",
+  "actor_type": "deployment_automation",
+  "actor_verified": true,
+  "status_publisher": {
+    "id": 68434857,
+    "login": "railway-app[bot]",
+    "role": "github_deployment_status_publisher"
+  },
+  "release_reference": {
+    "deployment_id": 6512275496,
+    "status_id": 18496019631,
+    "environment": "surprising-possibility / production"
+  },
+  "change_kind": "canonical_rule_binding_changed",
+  "previous_value": {
+    "value": null,
+    "behavior_revision": "per-site-configured-value-unknown"
+  },
+  "parameters": {
+    "guard.patrol_reminder_minutes": 15,
+    "guard.patrol_scan_open_minutes": 5
+  },
+  "evidence_urls": [
+    "https://api.github.com/repos/Noctua76/noctua-panic-backend/deployments/6512275496/statuses",
+    "https://github.com/Noctua76/noctua-panic-backend/commit/24577be7412b0c1ff4e1cd6c34ca2ecf47a3b766"
+  ],
+  "interpretation": "Successful deployment observation of the change from per-site/fallback timing binding to canonical fixed 15/5 rules. Previous operational per-site scalar values are unknown; no 5-to-15 scalar transition is asserted."
+}
