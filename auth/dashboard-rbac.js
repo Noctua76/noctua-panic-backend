@@ -58,6 +58,7 @@ function routePermission(method, path) {
   if (path.startsWith("/settings/sites") && (path.includes("patrol-") || path.includes("patrol_"))) return mutation ? "patrols.manage" : "patrols.view";
   if (path.startsWith("/settings/patrol") || path.startsWith("/patrols") || path.startsWith("/patrol-points")) return mutation ? "patrols.manage" : (path.includes("/pdf") ? "exports.view" : "patrols.view");
   if (path.startsWith("/settings/sites") || path === "/sites") return mutation ? "sites.manage" : "sites.view";
+  if (path === "/settings/operational-config") return require("../settings/operational-config").SETTINGS_READ_PERMISSIONS;
   if (path === "/settings/config") return "dashboard.view";
   if (path === "/admin/active") return "dashboard.view";
   return mutation ? "__unclassified_mutation__" : "dashboard.view";

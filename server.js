@@ -411,6 +411,8 @@ app.use(
 );
 
 // --- OpenAI Assistant connection ---
+const { INCIDENT_RULES, AI_MODEL } = require("./operational-rules");
+const { createOperationalConfigRouter, legacyConfig } = require("./settings/operational-config");
 const OpenAI = require("openai");
 
 const client = new OpenAI({
@@ -421,7 +423,7 @@ const client = new OpenAI({
 async function processIncidentLog(message) {
   try {
     const response = await client.responses.create({
-      model: "gpt-4.1-mini",
+      model: AI_MODEL,
       input: message
     });
 
@@ -8120,30 +8122,15 @@ app.get("/settings/alert-configuration", requireAuth, async (req, res) => {
 // ----------------------------------------------------------
 // DASHBOARD SETTINGS CONFIG
 // ----------------------------------------------------------
-app.get("/settings/config", async (req, res) => {
-  res.json({
-    status: "ok",
-
-    incident_rules: {
-      timeline_reset: process.env.TIMELINE_RESET || "1 hour",
-      default_priority: process.env.DEFAULT_PRIORITY || "High",
-      ai_intake: process.env.AI_INTAKE_ENABLED === "true" ? "Enabled" : "Disabled",
-    },
-
-    guard_sessions: {
-      heartbeat: process.env.GUARD_HEARTBEAT || "30 sec",
-      offline_timeout: process.env.GUARD_OFFLINE_TIMEOUT || "90 sec",
-      auto_close: process.env.GUARD_AUTO_CLOSE === "true" ? "Enabled" : "Disabled",
-    },
-
-    notifications: {
-      desktop_alerts: process.env.DESKTOP_ALERTS_ENABLED === "true" ? "Enabled" : "Disabled",
-      sound_alerts: process.env.SOUND_ALERTS_ENABLED === "true" ? "Enabled" : "Disabled",
-      push_notifications: process.env.PUSH_NOTIFICATIONS_ENABLED === "true" ? "Enabled" : "Disabled",
-    },
-  });
+app.use("/settings", createOperationalConfigRouter({
+  requireAuth, requireAnyPermission: dashboardRbac.requireAnyPermission,
+}));
+// Preserve legacy response keys, require the existing dashboard.view authorization.
+app.get("/settings/config", requireAuth, (req, res) => {
+  res.set("Cache-Control", "private, no-store, max-age=0");
+  res.set("Vary", "Authorization");
+  return res.json(legacyConfig(process.env));
 });
-
 
 // ----------------------------------------------------------
 // SYSTEM STATUS
@@ -8334,10 +8321,10 @@ const {
     $2::int,
     $3::int,
     'active',
-    'High',
+    '${INCIDENT_RULES.defaultPanicPriority}',
     $4::timestamptz,
     NULL,
-    $4::timestamptz + INTERVAL '2 minutes',
+    $4::timestamptz + INTERVAL '${INCIDENT_RULES.activeToInProgressMinutes} minutes',
     $5,
     true,
     $6,

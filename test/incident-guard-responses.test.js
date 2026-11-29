@@ -21,6 +21,7 @@ function routes(pool, ai = async () => 'summary', Clock = Date, nativeRenderer =
   let aiCalls = 0, pdfHtml = '';
   const requireGuardAuth = () => {}, requireAuth = () => {};
   const sandbox = {
+    INCIDENT_RULES: require("../operational-rules").INCIDENT_RULES,
     process: { env: { PORT: '8080' } },
     questionnaireRuntime: { enabled:false,captureColumns:'',captureValues:'',enqueue() {} },
     app: Object.fromEntries(['get','post'].map(method => [method, (route, auth, handler) => {
@@ -114,6 +115,8 @@ test('real PostgreSQL: association, atomic persistence, retries and report separ
     assert.deepEqual(rows.map(row => row.answer), Object.values(answers));
     assert.equal(Number(r.dispatches[0].incident_id), id); assert.equal(r.dispatches[0].companyId, 1);
     const incident = (await pool.query('SELECT * FROM incidents WHERE id=$1', [id])).rows[0];
+    assert.equal(incident.priority, 'High');
+    assert.equal(new Date(incident.auto_reset_time) - new Date(incident.trigger_time), 120000);
     assert.equal(incident.status, 'active'); assert.equal(Number(incident.incident_latitude), 38); assert.equal(incident.incident_address, 'Test address');
   });
   await t.test('429 and indefinitely hung AI cannot block structured persistence', async () => {

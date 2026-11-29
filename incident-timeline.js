@@ -1,4 +1,5 @@
-const INCIDENT_RESOLVED_RECENT_HOURS = 2;
+const { INCIDENT_RULES } = require("./operational-rules");
+const INCIDENT_RESOLVED_RECENT_HOURS = INCIDENT_RULES.resolvedTimelineVisibilityHours;
 const INCIDENT_RESOLVED_RECENT_MS =
   INCIDENT_RESOLVED_RECENT_HOURS * 60 * 60 * 1000;
 
