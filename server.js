@@ -413,6 +413,7 @@ app.use(
 // --- OpenAI Assistant connection ---
 const { INCIDENT_RULES, AI_MODEL } = require("./operational-rules");
 const { createOperationalConfigRouter, legacyConfig } = require("./settings/operational-config");
+const { createNotificationHistory } = require("./settings/notification-history");
 const OpenAI = require("openai");
 
 const client = new OpenAI({
@@ -8124,6 +8125,7 @@ app.get("/settings/alert-configuration", requireAuth, async (req, res) => {
 // ----------------------------------------------------------
 app.use("/settings", createOperationalConfigRouter({
   requireAuth, requireAnyPermission: dashboardRbac.requireAnyPermission,
+  notificationHistory: createNotificationHistory(),
 }));
 // Preserve legacy response keys, require the existing dashboard.view authorization.
 app.get("/settings/config", requireAuth, (req, res) => {

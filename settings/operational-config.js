@@ -1,6 +1,7 @@
 const express = require('express');
 const { INCIDENT_RULES, AI_MODEL } = require('../operational-rules');
 const { PATROL_TIMING } = require('../patrol/lifecycle');
+const { currentNotificationValues } = require('./notification-history');
 const SETTINGS_READ_PERMISSIONS = Object.freeze([
   'dashboard.view', 'incidents.view', 'sites.view', 'guards.view', 'patrols.view',
   'alerts.view', 'users.view', 'roles.view', 'system_status.tenant',
@@ -32,14 +33,16 @@ function legacyConfig(env = {}) {
     configuration_semantics: 'Deprecated display keys; use operational-config. Timeline visibility does not delete history. Configuration is not delivery evidence.',
   };
 }
-function createOperationalConfigRouter({ requireAuth, requireAnyPermission, env = process.env }) {
+function createOperationalConfigRouter({ requireAuth, requireAnyPermission, env = process.env, notificationHistory = null }) {
   const router = express.Router();
   router.get('/operational-config', requireAuth, requireAnyPermission(SETTINGS_READ_PERMISSIONS), (req, res) => {
     res.set('Cache-Control', 'private, no-store, max-age=0');
     res.set('Vary', 'Authorization');
     const companyId = Number(req.auth?.effective_company_id);
     if (!Number.isSafeInteger(companyId) || companyId <= 0) return res.status(403).json({ status: 'error', code: 'TENANT_CONTEXT_REQUIRED' });
-    return res.json(operationalConfig(companyId, env));
+    const config = operationalConfig(companyId, env);
+    config.notification_history = notificationHistory?.read(currentNotificationValues(config)) || { status: 'unavailable', parameters: {} };
+    return res.json(config);
   });
   return router;
 }
