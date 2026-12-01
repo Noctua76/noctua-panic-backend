@@ -1,0 +1,30 @@
+name: Notification History Checkpoint
+on:
+  deployment_status:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */6 * * *'
+permissions:
+  contents: read
+jobs:
+  checkpoint:
+    if: >-
+      (github.event_name == 'deployment_status' && github.event.deployment_status.state == 'success' &&
+       github.event.deployment.environment == 'surprising-possibility / production') ||
+      github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Append verified public release metadata (no deployment)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node release/notification-checkpoint.cjs

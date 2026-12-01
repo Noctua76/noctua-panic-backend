@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "parameters": {
+    "guard.patrol_reminders": {
+      "value": true,
+      "behavior_revision": "backend-patrol-push-v1"
+    },
+    "guard.patrol_reminder_minutes": {
+      "value": 15,
+      "behavior_revision": "minutes-before-schedule"
+    },
+    "guard.patrol_scan_open_minutes": {
+      "value": 5,
+      "behavior_revision": "minutes-before-schedule"
+    }
+  }
+}

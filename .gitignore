@@ -1,3 +1,7 @@
 node_modules/
 .env
 .DS_Store
+
+# Generated public release-evidence bundle (produced inside Docker build)
+release/notification-history-bundle.json
+release/notification-history-bundle.verification.json

@@ -52,16 +52,19 @@ test('execution literals remain exactly equivalent, AI disclosure boundary and S
 test('authenticated read-only router enforces RBAC, effective tenant scope, cache policy and unsupported mutations', async () => {
   const rbac = createDashboardRbac({pool:{query(){throw Error('No database work is permitted in this contract');}}});
   const identities={reader:{effective_company_id:7,permissions:['users.view']},other:{effective_company_id:8,permissions:['sites.view']},denied:{effective_company_id:7,permissions:[]},missing:{permissions:['users.view']},owner:{effective_company_id:9,is_system_owner:true,permissions:[],tenant_context_active:true,tenant_context_can_mutate:false}};
-  const app=express();app.use('/settings',createOperationalConfigRouter({requireAuth:(req,res,next)=>{req.auth=identities[req.headers.authorization];return req.auth?next():res.sendStatus(401);},requireAnyPermission:rbac.requireAnyPermission,env:{}}));
+  let metadataReads = 0;
+  const app=express();app.use('/settings',createOperationalConfigRouter({notificationHistory:{read(){metadataReads++;return {status:'unavailable',parameters:{}};}},requireAuth:(req,res,next)=>{req.auth=identities[req.headers.authorization];return req.auth?next():res.sendStatus(401);},requireAnyPermission:rbac.requireAnyPermission,env:{}}));
   const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));
   try{
     const url=`http://127.0.0.1:${server.address().port}/settings/operational-config?company_id=999`;
     assert.equal((await fetch(url)).status,401);
     assert.equal((await fetch(url,{headers:{Authorization:'denied'}})).status,403);
     assert.equal((await fetch(url,{headers:{Authorization:'missing'}})).status,403);
+    assert.equal(metadataReads,0,'Unauthorized requests cannot start metadata retrieval');
     for(const [token,company]of [['reader',7],['other',8],['owner',9]]){
       const response=await fetch(url,{headers:{Authorization:token,'X-Company-Id':'999'}});assert.equal(response.status,200);assert.match(response.headers.get('cache-control'),/private, no-store/);assert.match(response.headers.get('vary'),/Authorization/);assert.equal((await response.json()).company_id,company);
     }
+    assert.equal(metadataReads,3);
     assert.equal((await fetch(url,{method:'POST',headers:{Authorization:'reader'}})).status,404);
     assert.ok(routePermission('GET','/settings/operational-config').includes('users.view'));
     assert.equal(routePermission('GET','/settings/config'),'dashboard.view');
