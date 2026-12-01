@@ -72,6 +72,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build runtime image without build secrets
         run: docker build --tag aegis-questionnaire-review .
+      - name: Verify image builds with both history transports offline
+        run: |
+          docker build --network=none --no-cache --target history-offline-baseline --tag aegis-history-offline-baseline --file security-tests/notification-history-offline.Dockerfile .
+          docker build --network=none --no-cache --target history-offline-retained --tag aegis-history-offline-retained --file security-tests/notification-history-offline.Dockerfile .
       - name: Verify runtime key provider and actual Chromium PDF
         run: |
           docker run --rm --network none --interactive aegis-questionnaire-review node <<'NODE'

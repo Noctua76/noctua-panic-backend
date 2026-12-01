@@ -58,16 +58,58 @@ test('application and standalone release writer use identical reviewed source se
  const {SOURCES}=require('../settings/notification-history');
  for(const source of sources)for(const key of ['repo','environment','seedId','seedSha','seedAt','path','seed'])assert.deepEqual(source[key],SOURCES.find(s=>s.repo===source.repo)[key]);
 });
-test('fresh-container bundle freezes checkpoint; outages fail the build without replacing prior artifact',async()=>{
+test('build hydration retains verified local history on outage/404 and prefers newer verified remote receipts',async()=>{
  const {bundle}=require('../release/bundle-notification-history.cjs');
- const fs=require('node:fs'),os=require('node:os'),path=require('node:path');const dir=fs.mkdtempSync(path.join(os.tmpdir(),'aegis-bundle-')),output=path.join(dir,'bundle.json');
+ const fs=require('node:fs'),os=require('node:os'),path=require('node:path');const dir=fs.mkdtempSync(path.join(os.tmpdir(),'aegis-build-fallback-')),output=path.join(dir,'bundle.json');
+ const status=()=>JSON.parse(fs.readFileSync(path.join(dir,'bundle.verification.json'),'utf8'));
  try {
   const cp=appendCheckpoint(emptyCheckpoint(source),[record(1)],source);
-  await bundle({output,fetchImpl:async url=>({ok:true,text:async()=>JSON.stringify(url.includes(source.repo)?cp:emptyCheckpoint(sources[1]))})});
-  const before=fs.readFileSync(output,'utf8');assert.equal(JSON.parse(before)[source.repo].receipts.length,1);
-  await assert.rejects(bundle({output,fetchImpl:async()=>{throw Error('synthetic outage');}}),/CHECKPOINT_BUNDLE_UNAVAILABLE/);
-  assert.equal(fs.readFileSync(output,'utf8'),before);
-  await bundle({output,fetchImpl:async()=>({ok:false,status:404})});assert.equal(JSON.parse(fs.readFileSync(output,'utf8'))[source.repo].receipts.length,0);
+  await bundle({output,localPaths:[],fetchImpl:async url=>({ok:true,status:200,text:async()=>JSON.stringify(url.includes(source.repo)?cp:emptyCheckpoint(sources[1]))})});
+  const before=fs.readFileSync(output,'utf8');assert.equal(status()[source.repo].status,'current');
+  for(const fetchImpl of [async()=>{throw Error('synthetic outage');},async()=>({ok:false,status:404}),async()=>({ok:true,status:200,text:async()=>'{invalid'})]){
+   await bundle({output,localPaths:[],fetchImpl});
+   assert.equal(fs.readFileSync(output,'utf8'),before);assert.equal(status()[source.repo].status,'unavailable');
+   assert.equal(status()[source.repo].selected_from,'verified_local_or_bundled');
+  }
+  const newer=appendCheckpoint(cp,[record(2,16)],source);
+  await bundle({output,localPaths:[],fetchImpl:async url=>({ok:true,status:200,text:async()=>JSON.stringify(url.includes(source.repo)?newer:emptyCheckpoint(sources[1]))})});
+  assert.equal(JSON.parse(fs.readFileSync(output))[source.repo].receipts.length,2);assert.equal(status()[source.repo].status,'current');
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+test('offline build without valid local metadata uses accepted baseline, never an invented change',async()=>{
+ const {bundle}=require('../release/bundle-notification-history.cjs'),{deriveHistory}=require('../settings/notification-history');
+ const fs=require('node:fs'),os=require('node:os'),path=require('node:path');const dir=fs.mkdtempSync(path.join(os.tmpdir(),'aegis-build-baseline-')),output=path.join(dir,'bundle.json');
+ try {
+  fs.writeFileSync(output,'null');
+  const cp=await bundle({output,localPaths:[],fetchImpl:async()=>{throw Error('offline');}});
+  assert.deepEqual(cp[source.repo],emptyCheckpoint(source));const history=deriveHistory(source,cp[source.repo].receipts);
+  assert.equal(history[id].last_changed_at,'2026-09-17T21:15:44Z');assert.equal(history['guard.patrol_reminders'].last_changed_at,null);
+  const verification=JSON.parse(fs.readFileSync(path.join(dir,'bundle.verification.json'),'utf8'));
+  assert.equal(verification[source.repo].status,'unavailable');assert.equal(verification[source.repo].selected_from,'accepted_baseline');
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+test('build fallback merges valid local checkpoints, refuses conflicts/regressions and handles per-source partial availability',async()=>{
+ const {bundle}=require('../release/bundle-notification-history.cjs');const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'aegis-build-merge-')),output=path.join(dir,'bundle.json'),mirror=path.join(dir,'mirror.json');
+ try{
+  const a=appendCheckpoint(emptyCheckpoint(source),[record(1)],source),b=appendCheckpoint(a,[record(2,16)],source);
+  fs.writeFileSync(output,JSON.stringify({[source.repo]:a}));fs.writeFileSync(mirror,JSON.stringify({[source.repo]:b}));
+  await bundle({output,localPaths:[mirror],fetchImpl:async url=>({ok:true,status:200,text:async()=>JSON.stringify(url.includes(source.repo)?a:emptyCheckpoint(sources[1]))})});
+  assert.equal(JSON.parse(fs.readFileSync(output))[source.repo].digest,b.digest);
+  let status=JSON.parse(fs.readFileSync(path.join(dir,'bundle.verification.json')));assert.equal(status[source.repo].status,'unavailable');assert.equal(status[sources[1].repo].status,'current');
+  const conflict=appendCheckpoint(emptyCheckpoint(source),[record(1,99)],source);
+  await bundle({output,localPaths:[mirror],fetchImpl:async()=>({ok:true,status:200,text:async()=>JSON.stringify(conflict)})});
+  assert.equal(JSON.parse(fs.readFileSync(output))[source.repo].digest,b.digest);
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+test('bounded build deadline selects verified fallback instead of blocking the operational build',async()=>{
+ const {bundle}=require('../release/bundle-notification-history.cjs');const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'aegis-build-timeout-')),output=path.join(dir,'bundle.json');
+ try{
+  const cp=appendCheckpoint(emptyCheckpoint(source),[record(1)],source);fs.writeFileSync(output,JSON.stringify({[source.repo]:cp}));
+  const result=await bundle({output,localPaths:[],deadlineMs:10,fetchImpl:async(_url,{signal})=>new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(Error('synthetic deadline')),{once:true}))});
+  assert.equal(result[source.repo].digest,cp.digest);
+  const status=JSON.parse(fs.readFileSync(path.join(dir,'bundle.verification.json')));assert.equal(status[source.repo].status,'unavailable');assert.equal(status[sources[1].repo].status,'unavailable');
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 test('cold replacement reads a frozen build checkpoint without disk mirror or either GitHub transport',()=>{
