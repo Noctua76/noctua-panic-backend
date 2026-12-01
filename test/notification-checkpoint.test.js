@@ -70,3 +70,15 @@ test('fresh-container bundle freezes checkpoint; outages fail the build without 
   await bundle({output,fetchImpl:async()=>({ok:false,status:404})});assert.equal(JSON.parse(fs.readFileSync(output,'utf8'))[source.repo].receipts.length,0);
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
+test('cold replacement reads a frozen build checkpoint without disk mirror or either GitHub transport',()=>{
+ const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),{spawnSync}=require('node:child_process');
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'aegis-cold-container-'));
+ try {
+  for(const folder of ['settings','release'])fs.mkdirSync(path.join(dir,folder));
+  for(const name of ['settings/notification-history.js','settings/notification-history-baseline.json','settings/notification-parameters.json','release/notification-checkpoint.cjs'])fs.copyFileSync(path.join(__dirname,'..',name),path.join(dir,name));
+  const checkpoint=appendCheckpoint(emptyCheckpoint(source),[record(1,16),record(2,15)],source);
+  fs.writeFileSync(path.join(dir,'release/notification-history-bundle.json'),JSON.stringify({[source.repo]:checkpoint}));
+  const child=spawnSync(process.execPath,['-e',`const {createNotificationHistory}=require('./settings/notification-history');const history=createNotificationHistory({cachePath:null,fetchImpl:async()=>{throw Error('offline')}});(async()=>{history.read({'guard.patrol_reminder_minutes':15});await history.settle();console.log(JSON.stringify(history.read({'guard.patrol_reminder_minutes':15})));})();`],{cwd:dir,encoding:'utf8',timeout:5000});
+  assert.equal(child.status,0,child.stderr);const result=JSON.parse(child.stdout);assert.equal(result.parameters[id].release_reference.status_id,2);assert.equal(result.parameters[id].events.length,3);assert.equal(result.verification.status,'unavailable');
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
