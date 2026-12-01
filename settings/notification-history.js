@@ -67,63 +67,84 @@ function deriveHistory(source, releases) {
   }
   return parameters;
 }
-function createNotificationHistory({ fetchImpl = fetch, now = Date.now, ttlMs = 3600000, deadlineMs = 8000 } = {}) {
-  let cache = null, expires = 0, pending = null;
+// The repository checkpoint is the durable source. This atomic disk mirror only
+// accelerates process restarts; it is not claimed to survive container replacement.
+function createNotificationHistory({ fetchImpl = fetch, now = Date.now, ttlMs = 3600000, deadlineMs = 8000,
+  cachePath = require('node:path').join(require('node:os').tmpdir(), 'aegis-notification-history-v2.json') } = {}) {
+  const fs = require('node:fs');
+  const { emptyCheckpoint, validateCheckpoint, extendsCheckpoint } = require('../release/notification-checkpoint.cjs');
+  let checkpoints = Object.fromEntries(SOURCES.map(source => [source.repo, emptyCheckpoint(source)]));
+  // Docker's release build freezes the latest durable repository checkpoint.
+  // Initial source-only/test checkouts legitimately have no generated bundle.
+  try {
+    const bundled = JSON.parse(fs.readFileSync(require('node:path').join(__dirname, '../release/notification-history-bundle.json'), 'utf8'));
+    for (const source of SOURCES) if (bundled[source.repo]) checkpoints[source.repo] = validateCheckpoint(bundled[source.repo], source);
+  } catch { /* Accepted historical baseline remains available. */ }
+  let verification = { status: 'pending', checked_at: null, reason: null };
+  let expires = 0, pending = null;
+  try {
+    if (cachePath && fs.statSync(cachePath).size <= 16000000) {
+      const stored = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+      for (const source of SOURCES) if (stored[source.repo]) {
+        const candidate = validateCheckpoint(stored[source.repo], source);
+        if (extendsCheckpoint(candidate, checkpoints[source.repo])) checkpoints[source.repo] = candidate;
+      }
+    }
+  } catch { /* Missing/corrupt local mirror never removes the bundled accepted history. */ }
+  function persist() {
+    if (!cachePath) return;
+    const temp = `${cachePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    try {
+      const fd = fs.openSync(temp, 'wx', 0o600);
+      try { fs.writeFileSync(fd, JSON.stringify(checkpoints)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      fs.renameSync(temp, cachePath);
+    } catch { verification.local_mirror = 'unavailable'; }
+    finally { try { fs.unlinkSync(temp); } catch { /* No partial mirror retained. */ } }
+  }
   async function refresh() {
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), deadlineMs);
-    async function get(repo, path) {
-      const response = await fetchImpl(`https://api.github.com/repos/${repo}/${path}`, { method: 'GET', redirect: 'error', signal: controller.signal, headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Aegis-Link-Notification-History' } });
-      if (!response.ok) throw Error('METADATA_UNAVAILABLE');
-      const text = await response.text();
-      if (text.length > 1500000) throw Error('METADATA_TOO_LARGE');
-      return JSON.parse(text);
-    }
+    const reasons = [];
     try {
-      const all = {};
       for (const source of SOURCES) {
-        let found = false, deployments = [];
-        for (let page = 1; page <= 3 && !found; page++) {
-          const rows = await get(source.repo, `deployments?per_page=100&page=${page}`);
-          if (!Array.isArray(rows)) throw Error('INVALID_DEPLOYMENTS');
-          for (const row of rows) {
-            if (row.environment !== source.environment) continue;
-            if (row.id === source.seedId) { if (row.sha !== source.seedSha) throw Error('SEED_MISMATCH'); deployments.push(row); found = true; break; }
-            deployments.push(row);
+        let loaded = false;
+        // raw.githubusercontent.com is independent of REST API quotas/outages.
+        for (const url of [
+          `https://raw.githubusercontent.com/${source.repo}/meta/notification-history/checkpoint.json`,
+          `https://api.github.com/repos/${source.repo}/contents/checkpoint.json?ref=meta%2Fnotification-history`,
+        ]) {
+          try {
+            const response = await fetchImpl(url, { method: 'GET', redirect: 'error', signal: controller.signal,
+              headers: { Accept: 'application/vnd.github.raw+json', 'User-Agent': 'Aegis-Link-Notification-History' } });
+            if (!response.ok) throw Error('CHECKPOINT_UNAVAILABLE');
+            const body = await response.text();
+            if (body.length > 8000000) throw Error('CHECKPOINT_TOO_LARGE');
+            const next = validateCheckpoint(JSON.parse(body), source);
+            if (!extendsCheckpoint(next, checkpoints[source.repo])) throw Error('CHECKPOINT_REGRESSION');
+            checkpoints[source.repo] = next; loaded = true; break;
+          } catch (error) {
+            if (controller.signal.aborted) break;
+            if (['CHECKPOINT_REGRESSION','INVALID_CHECKPOINT','CHECKPOINT_TOO_LARGE'].includes(error.message)) reasons.push(error.message);
           }
-          if (rows.length < 100) break;
         }
-        if (!found || deployments.length > 50) throw Error('HISTORY_GAP');
-        const releases = [], snapshots = new Map([[source.seedSha, { version: 1, parameters: source.seed }]]);
-        for (const deployment of deployments) {
-          if (!sha(deployment.sha) || !Number.isSafeInteger(deployment.id)) throw Error('INVALID_DEPLOYMENT');
-          const statuses = await get(source.repo, `deployments/${deployment.id}/statuses?per_page=100`);
-          if (!Array.isArray(statuses) || !statuses.length || statuses.length >= 100) throw Error('STATUS_UNAVAILABLE');
-          const successes = statuses.filter(s => s.state === 'success' && Date.parse(s.created_at) > Date.parse(source.seedAt));
-          if (!successes.length) continue;
-          if (!snapshots.has(deployment.sha)) {
-            const file = await get(source.repo, `contents/${source.path}?ref=${deployment.sha}`);
-            if (file.encoding !== 'base64' || typeof file.content !== 'string' || file.content.length > 16000) throw Error('SNAPSHOT_UNAVAILABLE');
-            snapshots.set(deployment.sha, JSON.parse(Buffer.from(file.content, 'base64').toString('utf8')));
-          }
-          for (const success of successes) releases.push({ id: success.id, deployment_id: deployment.id, sha: deployment.sha, at: success.created_at, environment: deployment.environment, status_actor_id: success.creator?.id, status_actor_login: success.creator?.login, snapshot: snapshots.get(deployment.sha) });
-        }
-        Object.assign(all, deriveHistory(source, releases));
+        if (!loaded) reasons.push(controller.signal.aborted ? 'DEADLINE_EXCEEDED' : 'CHECKPOINT_UNAVAILABLE');
       }
-      cache = { status: 'available', observed_at: new Date(now()).toISOString(), parameters: all };
-    } catch (error) {
-      const reasons = new Set(['METADATA_UNAVAILABLE','METADATA_TOO_LARGE','INVALID_DEPLOYMENTS','SEED_MISMATCH','HISTORY_GAP','INVALID_DEPLOYMENT','STATUS_UNAVAILABLE','SNAPSHOT_UNAVAILABLE','INVALID_SNAPSHOT','INVALID_PARAMETER','INVALID_RELEASE']);
-      cache = { status: 'unavailable', reason: controller.signal.aborted ? 'DEADLINE_EXCEEDED' : reasons.has(error?.message) ? error.message : 'INVALID_METADATA', observed_at: new Date(now()).toISOString(), parameters: {} };
-    }
-    finally { clearTimeout(timer); expires = now() + ttlMs; pending = null; }
+      verification = { status: reasons.length ? 'unavailable' : 'current', checked_at: new Date(now()).toISOString(),
+        reason: reasons[0] || null };
+      persist();
+    } finally { clearTimeout(timer); expires = now() + ttlMs; pending = null; }
   }
   return {
     read(current) {
       if (now() >= expires && !pending) pending = refresh();
-      const result = { status: cache && now() < expires ? cache.status : 'unavailable', observed_at: cache?.observed_at || null, reason: cache?.reason || null, parameters: {} };
+      const parameters = {};
+      for (const source of SOURCES) Object.assign(parameters, deriveHistory(source, checkpoints[source.repo].receipts));
+      const result = { status: 'available', observed_at: verification.checked_at,
+        verification: { ...verification, status: pending ? 'pending' : verification.status, checkpoints: Object.fromEntries(SOURCES.map(source => [source.repo, { digest: checkpoints[source.repo].digest, reconciliation: checkpoints[source.repo].reconciliation }])) }, parameters: {} };
       for (const [id, value] of Object.entries(current)) {
-        const entry = result.status === 'available' ? cache.parameters[id] : null;
-        // Never display another release's provenance next to this runtime's different value.
-        result.parameters[id] = entry && entry.current.value === value && (!require('./notification-parameters.json').parameters[id] || entry.current.behavior_revision === require('./notification-parameters.json').parameters[id].behavior_revision) ? entry : unknown(entry ? 'runtime_value_mismatch' : 'metadata_unavailable');
+        const entry = parameters[id];
+        result.parameters[id] = entry && entry.current.value === value &&
+          (!require('./notification-parameters.json').parameters[id] || entry.current.behavior_revision === require('./notification-parameters.json').parameters[id].behavior_revision)
+          ? entry : unknown(entry ? 'runtime_value_mismatch' : 'metadata_unavailable');
       }
       return result;
     },

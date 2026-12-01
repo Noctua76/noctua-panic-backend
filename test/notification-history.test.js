@@ -27,49 +27,66 @@ test('catalog validates actual runtime timings and implementation; existing inci
   assert.deepEqual(c.incident_rules,{activeToInProgressMinutes:2,resolvedTimelineVisibilityHours:2,defaultPanicPriority:'High',management:'protected_read_only',transitionMechanism:'site_monitoring'});
   assert.equal(c.ai.model,'gpt-4.1-mini');
 });
-function fakeFetch(mode='ok') {
- const calls=[];
- return {calls,fetch:async(url,opts)=>{
-  assert.equal(opts.method,'GET');assert.equal(opts.redirect,'error');assert.equal(opts.headers.Authorization,undefined);calls.push(url);
-  assert.ok(url.startsWith('https://api.github.com/repos/Noctua76/'));
-  if(mode==='network')throw Error('synthetic unavailable');
-  const s=SOURCES.find(s=>url.includes(s.repo));let body;
-  if(url.includes('/deployments?'))body=mode==='gap'?[]:[{id:s.seedId,sha:s.seedSha,environment:s.environment}];
-  else if(url.includes('/statuses?'))body=[{id:10,state:'success',created_at:s.seedAt,creator:{id:1,login:'not-a-code-author'}}];
-  else throw Error('unexpected path');
-  return {ok:true,text:async()=>JSON.stringify(body)};
- }};
-}
-test('bounded lazy metadata fetch preserves sync config; cached redeploys, gaps and unavailable metadata fail honestly', async()=>{
- let clock=0;const f=fakeFetch();const service=createNotificationHistory({fetchImpl:f.fetch,now:()=>clock,ttlMs:100});
- const values=currentNotificationValues(operationalConfig(7,{}));assert.equal(service.read(values).status,'unavailable');await service.settle();
- let h=service.read(values);assert.equal(h.status,'available');assert.equal(h.parameters[id].last_changed_at,'2026-09-17T21:15:44Z');assert.equal(h.parameters['guard.patrol_reminders'].last_changed_at,null);assert.equal(f.calls.length,4);
- service.read(values);assert.equal(f.calls.length,4);clock=200;assert.equal(service.read(values).status,'unavailable');await service.settle();assert.equal(f.calls.length,8);
- for(const mode of ['gap','network']){const f=fakeFetch(mode),s=createNotificationHistory({fetchImpl:f.fetch});s.read(values);await s.settle();h=s.read(values);assert.equal(h.status,'unavailable');assert.equal(h.parameters[id].last_changed_at,null);}
+const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+const {emptyCheckpoint,appendCheckpoint}=require('../release/notification-checkpoint.cjs');
+function transport(checkpoints,fail=false) {return async(url,opts)=>{
+ assert.equal(opts.method,'GET');assert.equal(opts.redirect,'error');assert.equal(opts.headers.Authorization,undefined);
+ if(fail)throw Error('synthetic outage');
+ const src=SOURCES.find(s=>url.includes(s.repo));return {ok:true,text:async()=>JSON.stringify(checkpoints?.[src.repo] || emptyCheckpoint(src))};
+};}
+test('bundled accepted history survives initial outage; freshness is separate, never a fabricated change',async()=>{
+ const service=createNotificationHistory({fetchImpl:transport(null,true),cachePath:null});
+ const values=currentNotificationValues(operationalConfig(7,{}));let h=service.read(values);
+ assert.equal(h.parameters[id].last_changed_at,'2026-09-17T21:15:44Z');assert.equal(h.verification.status,'pending');
+ await service.settle();h=service.read(values);assert.equal(h.verification.status,'unavailable');
+ assert.equal(h.parameters[id].last_changed_at,'2026-09-17T21:15:44Z');assert.equal(h.parameters['guard.patrol_reminders'].last_changed_at,null);
 });
-test('provider detects successful value change then reactivation of the baseline as a fresh rollback', async()=>{
- const f=fakeFetch();const original=f.fetch;
- const service=createNotificationHistory({fetchImpl:async(url,opts)=>{
-  const s=SOURCES.find(s=>url.includes(s.repo));let body;
-  if(s===source&&url.includes('/deployments?'))body=[{id:123,sha:'a'.repeat(40),environment:s.environment},{id:s.seedId,sha:s.seedSha,environment:s.environment}];
-  else if(s===source&&url.includes('/123/statuses'))body=[{id:201,state:'success',created_at:'2026-11-30T00:00:00Z',creator:{id:68434857,login:'railway-app[bot]'}}];
-  else if(s===source&&url.includes('/'+s.seedId+'/statuses'))body=[{id:202,state:'success',created_at:'2026-11-30T01:00:00Z',creator:{id:68434857,login:'railway-app[bot]'}},{id:1,state:'success',created_at:s.seedAt}];
-  else if(url.includes('/contents/'))body={encoding:'base64',content:Buffer.from(JSON.stringify(snapshot(16))).toString('base64')};
-  else return original(url,opts);
-  return {ok:true,text:async()=>JSON.stringify(body)};
- }});
- const values=currentNotificationValues(operationalConfig(7,{}));service.read(values);await service.settle();const p=service.read(values).parameters[id];
- assert.equal(p.events.length,3);assert.equal(p.current.value,15);assert.equal(p.release_reference.status_id,202);
- assert.equal(service.read({...values,[id]:99}).parameters[id].last_changed_at,null);
+test('150+ releases, redeployments and rollback survive process restart without GitHub API',async()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'aegis-history-')),cachePath=path.join(dir,'checkpoint.json');
+ try {
+  const receipts=Array.from({length:155},(_,n)=>release(n+1,n===0?16:16,{at:new Date(Date.parse(source.seedAt)+(n+1)*60000).toISOString()}));
+  receipts.push(release(200,15,{at:'2026-12-01T10:00:00Z',sha:source.seedSha}));
+  const checkpoint=appendCheckpoint(emptyCheckpoint(source),receipts,source);
+  let failed=false,clock=1;
+  const service=createNotificationHistory({fetchImpl:(...args)=>transport({[source.repo]:checkpoint},failed)(...args),cachePath,now:()=>clock,ttlMs:100});
+  const values=currentNotificationValues(operationalConfig(7,{}));service.read(values);await service.settle();
+  const saved=service.read(values).parameters[id];assert.equal(saved.events.length,3);assert.equal(saved.release_reference.status_id,200);
+  const before=fs.readFileSync(cachePath,'utf8');failed=true;clock=200;
+  assert.deepEqual(service.read(values).parameters[id],saved);await service.settle();
+  assert.deepEqual(service.read(values).parameters[id],saved);assert.equal(service.read(values).verification.status,'unavailable');
+  assert.equal(fs.readFileSync(cachePath,'utf8'),before);
+  const child=require('node:child_process').spawnSync(process.execPath,['-e',`
+   const {createNotificationHistory}=require('./settings/notification-history');
+   const service=createNotificationHistory({cachePath:process.argv[1],fetchImpl:async()=>{throw Error('offline')}});
+   console.log(JSON.stringify(service.read({'guard.patrol_reminder_minutes':15})));service.settle();
+  `,cachePath],{cwd:path.join(__dirname,'..'),encoding:'utf8',timeout:5000});
+  assert.equal(child.status,0,child.stderr);assert.deepEqual(JSON.parse(child.stdout).parameters[id],saved);
+  assert.equal(service.read({...values,[id]:99}).parameters[id].last_changed_at,null);
+ } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
-
-test('history unavailable, malformed metadata, deadline and missing seed fail closed; reads stay nonblocking', async () => {
-  const values=currentNotificationValues(operationalConfig(7,{}));
-  for (const fetchImpl of [async()=>({ok:false}), async()=>({ok:true,text:async()=>JSON.stringify([])}), async(_url,opts)=>new Promise((_,reject)=>opts.signal.addEventListener('abort',()=>reject(Error('abort')),{once:true}))]) {
-    const service=createNotificationHistory({fetchImpl,deadlineMs:15});
-    assert.equal(service.read(values).parameters[id].last_changed_at,null);
-    await service.settle();assert.equal(service.read(values).status,'unavailable');
-  }
+test('checkpoint regression and malformed/truncated data cannot erase last verified evidence',async()=>{
+ let clock=1,body=appendCheckpoint(emptyCheckpoint(source),[release(1,16),release(2,15)],source);
+ const service=createNotificationHistory({cachePath:null,ttlMs:10,now:()=>clock,fetchImpl:async url=>({ok:true,text:async()=>JSON.stringify(url.includes(source.repo)?body:emptyCheckpoint(SOURCES[1]))})});
+ const values=currentNotificationValues(operationalConfig(7,{}));service.read(values);await service.settle();const known=service.read(values).parameters[id];
+ for(const invalid of [emptyCheckpoint(source),{...body,digest:'wrong'},[]]){
+  body=invalid;clock+=20;service.read(values);await service.settle();assert.deepEqual(service.read(values).parameters[id],known);assert.equal(service.read(values).verification.status,'unavailable');
+ }
+});
+test('independent raw transport works without REST API; API fallback and bounded deadline retain history',async()=>{
+ for(const rawFails of [false,true]){
+  const calls=[];const service=createNotificationHistory({cachePath:null,fetchImpl:async url=>{calls.push(url);if(rawFails&&url.includes('raw.githubusercontent'))return {ok:false};
+   return {ok:true,text:async()=>JSON.stringify(emptyCheckpoint(SOURCES.find(s=>url.includes(s.repo))))};}});
+  const values=currentNotificationValues(operationalConfig(7,{}));service.read(values);await service.settle();assert.equal(service.read(values).verification.status,'current');assert.equal(calls.length,rawFails?4:2);
+ }
+ const service=createNotificationHistory({cachePath:null,deadlineMs:10,fetchImpl:async(_url,opts)=>new Promise((_,reject)=>{if(opts.signal.aborted)reject(Error('aborted'));else opts.signal.addEventListener('abort',()=>reject(Error('aborted')),{once:true});})});
+ const values=currentNotificationValues(operationalConfig(7,{}));service.read(values);await service.settle();assert.equal(service.read(values).verification.reason,'DEADLINE_EXCEEDED');assert.equal(service.read(values).parameters[id].last_changed_at,'2026-09-17T21:15:44Z');
+});
+test('a corrupt or unwritable process mirror is sanitized, with accepted fallback preserved',async()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'aegis-corrupt-'));
+ try {const cachePath=path.join(dir,'cache.json');fs.writeFileSync(cachePath,'invalid');const service=createNotificationHistory({cachePath,fetchImpl:transport(null,true)});
+  const values=currentNotificationValues(operationalConfig(7,{}));assert.equal(service.read(values).parameters[id].last_changed_at,'2026-09-17T21:15:44Z');await service.settle();
+  const failed=createNotificationHistory({cachePath:path.join(dir,'missing','cache.json'),fetchImpl:transport()});failed.read(values);await failed.settle();assert.equal(failed.read(values).verification.local_mirror,'unavailable');
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
 test('a verified human status publisher is not inferred to be the change actor',()=>{

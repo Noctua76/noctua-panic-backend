@@ -50,3 +50,7 @@ Backend first, then Dashboard after independent acceptance. Initial releases wit
 | Patrol scan opens before schedule | `PATROL_TIMING.scanOpenMinutesBefore = 5` introduced/consumed in the same September commit; all four lifecycle.js revisions retain 5. | Actual rule source; later file changes do not change this parameter. | Same verified binding-change observation / Railway deployment automation; prior per-site scalar Unknown. |
 
 Source dates above are repository evidence only. Stage 1 Backend/Settings commits and build 563 are presentation/configuration-contract alignment and deployments, not new implementations or timing changes. No commit author/committer was promoted to responsible actor.
+
+## Superseding durability addendum
+
+The read-window, ephemeral cache and unavailable-clears-history descriptions above describe the original reviewed candidate. They are superseded by [notification-history-durability.md](notification-history-durability.md): durable Git checkpoints, automatic release capture, complete paginated reconciliation, build/runtime restart checkpoints and explicit verification freshness. Historical evidence and attribution boundaries above remain unchanged.

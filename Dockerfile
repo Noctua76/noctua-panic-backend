@@ -7,4 +7,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends chromium fonts-
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 COPY . .
+# Freeze public durable release history; API outages must not build an empty ledger.
+RUN node release/bundle-notification-history.cjs
 CMD ["node", "server.js"]
