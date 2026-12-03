@@ -6,6 +6,7 @@ const morgan = require('morgan');
 const {sensitiveResponseCache, SAFE_ACCESS_LOG_FORMAT, safeRequestError} = require('./security/sensitive-response-cache');
 const { Vonage } = require('@vonage/server-sdk');
 const pool = require("./db");
+const { readOpenIncidentCounts } = require("./incident-attention-counts");
 const { createQuestionnaireRuntime } = require("./questionnaire/runtime");
 const { registerQuestionnaireRoutes } = require("./questionnaire/routes");
 const questionnaireRuntime = createQuestionnaireRuntime();
@@ -8846,9 +8847,18 @@ aiStatus: row.incident_id
       escalation: row.needs_support ? "Supervisor required" : "Standby",
     }));
 
+    // Count all open incidents, not the latest incident selected for each site card.
+    // Aggregate failure must not break existing card consumers or imply zero incidents.
+    let openIncidentCounts = null;
+    try {
+      openIncidentCounts = await readOpenIncidentCounts(pool, req.auth.effective_company_id);
+    } catch {
+      console.error("SITE_MONITORING_COUNTS_UNAVAILABLE");
+    }
     res.json({
       status: "ok",
       cards,
+      open_incident_counts: openIncidentCounts,
     });
   } catch (err) {
     console.error("Site monitoring error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
