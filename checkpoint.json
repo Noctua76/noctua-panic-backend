@@ -2,10 +2,37 @@
   "version": 2,
   "source_repository": "Noctua76/noctua-panic-backend",
   "seed_sha": "bfa3b43759afc3baf9dd4cfb0a7cd9340fdb7828",
-  "receipts": [],
+  "receipts": [
+    {
+      "id": 23888678475,
+      "deployment_id": 8269251610,
+      "sha": "821db45353c0f93367481cbe142d818fd0d584ac",
+      "at": "2026-12-03T21:18:38Z",
+      "environment": "surprising-possibility / production",
+      "status_actor_id": 68434857,
+      "status_actor_login": "railway-app[bot]",
+      "snapshot": {
+        "version": 1,
+        "parameters": {
+          "guard.patrol_reminders": {
+            "value": true,
+            "behavior_revision": "backend-patrol-push-v1"
+          },
+          "guard.patrol_reminder_minutes": {
+            "value": 15,
+            "behavior_revision": "minutes-before-schedule"
+          },
+          "guard.patrol_scan_open_minutes": {
+            "value": 5,
+            "behavior_revision": "minutes-before-schedule"
+          }
+        }
+      }
+    }
+  ],
   "reconciliation": {
     "completed_at": "2026-12-02T21:39:30.232Z",
     "deployment_count": 477
   },
-  "digest": "d6ed481c0decd3e4bd406499004e3b009165947986b07880d484d98627d9227e"
+  "digest": "4c6213637921f5acf586d5ae2a4caa35af00b57b6d4d6b941a274cf20c25c77e"
 }
