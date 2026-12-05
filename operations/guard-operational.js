@@ -1,0 +1,150 @@
+const { PATROL_TIMING } = require('../patrol/lifecycle');
+
+const MONITOR_MS = 60_000;
+const STALE_MS = 2 * MONITOR_MS + 5_000;
+const RULES = Object.freeze([
+  {code:'PANIC_OPEN',enabled:true,source:'incidents.guard_ref + status active/in_progress',recovery:'confirmed resolved only'},
+  {code:'PATROL_OVERDUE',enabled:true,source:'existing scheduled/manual/random occurrences; exactly one standard scheduled-session owner',threshold:'existing patrol lifecycle scheduled_at',recovery:'completion or existing outcome correction'},
+  {code:'PATROL_MISSED',enabled:true,source:'existing lifecycle missed boundary with unambiguous owner',threshold:`min(scheduled_at + ${PATROL_TIMING.missedAfterMinutes} minutes, shift end)`,recovery:'completion or existing outcome correction; not acknowledgement/logout'},
+  {code:'HEARTBEAT_LOSS',enabled:false,reason:'No verified prolonged-loss SLA for background/locked-screen PWA; existing 90-second freshness is not an operational failure threshold'},
+  {code:'GPS_STALE',enabled:false,reason:'No verified prolonged GPS-loss SLA for background/locked-screen devices; location unavailable is not proof of failure'},
+]);
+
+// Reuses occurrence anchors, shift ownership windows and the existing lifecycle
+// timing. Conflicting owners are deliberately excluded rather than guessed.
+const OCCURRENCES_SQL = `
+ WITH owners AS (
+ SELECT gs.*,s.company_id,COALESCE(c.timezone,'Europe/Athens') tz,r.activated_at
+ FROM guard_sessions gs JOIN guards g ON g.id=gs.guard_id AND g.access_mode='standard'
+ JOIN sites s ON s.id=gs.site_id AND s.company_id=g.company_id JOIN companies c ON c.id=s.company_id
+ CROSS JOIN guard_operational_runtime r
+ WHERE gs.scheduled_shift_start IS NOT NULL AND gs.scheduled_shift_end>gs.scheduled_shift_start
+ AND gs.scheduled_shift_end >= COALESCE(r.last_success_at,r.activated_at) AT TIME ZONE COALESCE(c.timezone,'Europe/Athens')
+ ), occurrences AS (
+ SELECT o.*,ps.id schedule_id,'recurring'::text schedule_type,NULL::bigint random_occurrence_id,t.expected_at local_at
+ FROM owners o JOIN patrol_schedules ps ON ps.site_id=o.site_id AND ps.active AND ps.schedule_type='recurring' AND ps.interval_hours>0 AND ps.start_time IS NOT NULL
+ JOIN patrol_points pp ON pp.id=ps.patrol_point_id AND pp.active
+ CROSS JOIN LATERAL (SELECT (ps.created_at AT TIME ZONE o.tz)::date+ps.start_time anchor) a
+ CROSS JOIN LATERAL generate_series(
+  a.anchor+GREATEST(0,CEIL(EXTRACT(EPOCH FROM (GREATEST(o.scheduled_shift_start,o.activated_at AT TIME ZONE o.tz)-a.anchor))/(ps.interval_hours*3600))) * (ps.interval_hours||' hours')::interval,
+  LEAST(NOW() AT TIME ZONE o.tz,o.scheduled_shift_end-INTERVAL '1 microsecond'),(ps.interval_hours||' hours')::interval
+ ) t(expected_at)
+ UNION ALL
+ SELECT o.*,ps.id,'manual',NULL::bigint,ps.scheduled_date+ps.scheduled_time
+ FROM owners o JOIN patrol_schedules ps ON ps.site_id=o.site_id AND ps.active AND ps.schedule_type='manual'
+ JOIN patrol_points pp ON pp.id=ps.patrol_point_id AND pp.active
+ UNION ALL
+ SELECT o.*,NULL::bigint,'random',rpo.id,rpo.scheduled_at
+ FROM owners o JOIN random_patrol_occurrences rpo ON rpo.site_id=o.site_id AND rpo.company_id=o.company_id
+ JOIN random_patrol_days rpd ON rpd.id=rpo.random_patrol_day_id AND rpd.company_id=rpo.company_id AND rpd.site_id=rpo.site_id
+ JOIN patrol_points pp ON pp.id=rpd.patrol_point_id AND pp.active
+ ), scoped AS (
+ SELECT *,local_at AT TIME ZONE tz AS scheduled_utc,
+ LEAST(local_at+INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes',scheduled_shift_end) AT TIME ZONE tz AS missed_utc,
+ COUNT(*) OVER(PARTITION BY company_id,site_id,schedule_type,schedule_id,random_occurrence_id,local_at) AS owner_count
+ FROM occurrences WHERE local_at>=scheduled_shift_start AND local_at<scheduled_shift_end
+ AND local_at>=activated_at AT TIME ZONE tz AND local_at<=NOW() AT TIME ZONE tz
+ AND is_company_operational_at(company_id,local_at,tz)
+ ) SELECT scoped.*,scheduled_utc::text AS scheduled_utc,missed_utc::text AS missed_utc,local_at::text AS local_at FROM scoped ORDER BY scoped.company_id,scoped.guard_id,scoped.local_at`;
+
+async function connectBounded(pool) {
+  let expired=false, timer;
+  const pending=pool.connect().then(client=>{if(expired){client.release();throw new Error('OPS_POOL_DEADLINE');}return client;});
+  try {return await Promise.race([pending,new Promise((_,reject)=>{timer=setTimeout(()=>{expired=true;reject(new Error('OPS_POOL_DEADLINE'));},5000);})]);}
+  finally {clearTimeout(timer);}
+}
+async function readOnly(pool,fn) {
+ const c=await connectBounded(pool);
+ try {await c.query('BEGIN READ ONLY');await c.query("SET LOCAL statement_timeout='5s'");const out=await fn(c);await c.query('COMMIT');return out;}
+ catch(e){await c.query('ROLLBACK').catch(()=>{});throw e;}finally{c.release();}
+}
+async function apply(c,row,kind,key,reason,severity,description,active,resolution='source_recovered',sourceAt=null,incidentId=null){
+ return c.query('SELECT guard_ops_apply($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)',[row.company_id,row.guard_id,row.site_id,row.session_id??null,kind,String(key),reason,severity,description,active,sourceAt,incidentId,resolution]);
+}
+
+function createGuardOperationalService({pool,logger=console}) {
+ let timer=null, running=false;
+ async function reconcile(){
+  if(running)return;running=true;let c,locked=false;const deadline=Date.now()+50000;const budget=()=>{if(Date.now()>deadline)throw new Error('OPS_MONITOR_DEADLINE');};
+  try{
+   c=await connectBounded(pool);await c.query("SET statement_timeout='5s';SET timezone='UTC'");
+   locked=(await c.query("SELECT pg_try_advisory_lock(hashtext('aegis:guard-operational-monitor')) AS ok")).rows[0].ok;if(!locked)return;
+   // Capture even short-lived Active→Resolved transitions across monitor downtime.
+   // Each receipt is applied atomically with its processed marker; restart retries
+   // safely. The singleton worker lock serializes independent Backend processes.
+   const pending=await c.query('SELECT * FROM guard_operational_source_events WHERE processed_at IS NULL ORDER BY id LIMIT 1000');
+   for(const event of pending.rows){budget();
+    await c.query('BEGIN');
+    try{
+     const p=event.payload;
+     const row=(await c.query("SELECT s.company_id,COALESCE(co.timezone,'Europe/Athens') AS tz FROM sites s JOIN companies co ON co.id=s.company_id WHERE s.id=$1",[p.site_id])).rows[0];
+     if(row){
+      const sourceDate=async value=>value?(await c.query('SELECT guard_ops_source_utc($1,$2) AS t',[String(value),row.tz])).rows[0].t:null;
+      if(event.source_type==='incident' && /^[0-9]+$/.test(String(p.guard_ref)) && Number(p.company_id)===row.company_id){
+       await apply(c,{...p,company_id:row.company_id,guard_id:Number(p.guard_ref),session_id:p.guard_session_id},'incident',p.id,'PANIC_OPEN','critical','Open Panic Alert',['active','in_progress'].includes(p.status),'incident_resolved',await sourceDate(p.trigger_time),p.id);
+      }else if(event.source_type==='session'){
+       await apply(c,{...p,company_id:row.company_id,session_id:p.id},'session',p.id,'DUTY_SESSION','normal','Guard session',!p.logout_time,'session_ended',await sourceDate(p.login_time));
+      }else if(event.source_type==='patrol'){
+       const found=await c.query(`SELECT * FROM guard_operational_patrol_observations WHERE company_id=$1 AND site_id=$2 AND ((random_occurrence_id IS NOT NULL AND random_occurrence_id=$3) OR (random_occurrence_id IS NULL AND schedule_id=$4 AND schedule_type=$5 AND scheduled_at=$6::timestamp AT TIME ZONE $7))`,[row.company_id,p.site_id,p.random_occurrence_id,p.schedule_id,p.schedule_type||'recurring',p.scheduled_at,row.tz]);
+       for(const obs of found.rows)for(const reason of ['PATROL_OVERDUE','PATROL_MISSED'])await apply(c,obs,'patrol',obs.source_key,reason,'attention',reason==='PATROL_OVERDUE'?'Patrol overdue':'Patrol not completed',false,'patrol_completed');
+       if(!found.rowCount&&p.completion_status==='completed_late'){
+        const owner={...p,company_id:row.company_id};
+        await apply(c,owner,'patrol','log:'+p.id,'PATROL_COMPLETED_LATE','attention','Late patrol completion confirmed',true,'late_completion_observed',await sourceDate(p.patrol_time));
+        await apply(c,owner,'patrol','log:'+p.id,'PATROL_COMPLETED_LATE','attention','Late patrol completion confirmed',false,'late_completion_observed');
+       }
+      }
+     }
+     await c.query('UPDATE guard_operational_source_events SET processed_at=clock_timestamp() WHERE id=$1',[event.id]);await c.query('COMMIT');
+    }catch(error){await c.query('ROLLBACK');throw error;}
+   }
+   if(pending.rowCount===1000)throw new Error('OPS_SOURCE_BACKLOG');
+   const incidents=await c.query(`SELECT i.*,i.guard_ref AS guard_id,i.guard_session_id AS session_id FROM incidents i JOIN guards g ON g.id=i.guard_ref AND g.company_id=i.company_id AND g.access_mode='standard' JOIN sites s ON s.id=i.site_id AND s.company_id=i.company_id WHERE i.status IN ('active','in_progress') ORDER BY i.company_id,i.guard_ref,i.id`);
+   for(const i of incidents.rows){budget();await apply(c,i,'incident',i.id,'PANIC_OPEN','critical','Open Panic Alert',true,'source_recovered',i.trigger_time,i.id);}
+   // Closed sources are checked explicitly. Absence of telemetry never closes a cause.
+   const resolved=await c.query(`SELECT h.*,i.status AS source_status FROM guard_operational_history h JOIN incidents i ON i.id=h.incident_id AND i.company_id=h.company_id AND i.guard_ref=h.guard_id WHERE h.ended_at IS NULL AND h.source_type='incident' AND i.status='resolved' ORDER BY h.company_id,h.guard_id,h.id`);
+   for(const h of resolved.rows){budget();await apply(c,h,'incident',h.source_key,'PANIC_OPEN','critical',h.description,false,'incident_resolved');}
+   const sessions=await c.query(`SELECT gs.*,gs.id AS session_id,s.company_id FROM guard_sessions gs JOIN sites s ON s.id=gs.site_id JOIN guards g ON g.id=gs.guard_id AND g.company_id=s.company_id AND g.access_mode='standard' WHERE gs.logout_time IS NULL AND (gs.scheduled_shift_end IS NULL OR gs.scheduled_shift_end+INTERVAL '15 minutes'>NOW() AT TIME ZONE 'Europe/Athens') ORDER BY s.company_id,gs.guard_id,gs.id`);
+   for(const gs of sessions.rows){budget();await apply(c,gs,'session',gs.id,'DUTY_SESSION','normal','Guard session',true,'session_ended');}
+   const ended=await c.query(`SELECT h.* FROM guard_operational_history h JOIN guard_sessions gs ON gs.id=h.session_id WHERE h.source_type='session' AND h.ended_at IS NULL AND (gs.logout_time IS NOT NULL OR gs.scheduled_shift_end+INTERVAL '15 minutes'<=NOW() AT TIME ZONE 'Europe/Athens') ORDER BY h.company_id,h.guard_id,h.id`);
+   for(const h of ended.rows){budget();await apply(c,h,'session',h.source_key,'DUTY_SESSION','normal',h.description,false,'session_ended');}
+   const occurrences=await c.query(OCCURRENCES_SQL);let ambiguous=0;const ambiguousByCompany={};
+   for(const o of occurrences.rows){budget();
+    if(Number(o.owner_count)!==1){ambiguous++;ambiguousByCompany[o.company_id]=(ambiguousByCompany[o.company_id]||0)+1;continue;}
+    const key=`${o.schedule_type}:${o.random_occurrence_id??o.schedule_id}:${o.scheduled_utc}`;
+    const localEpoch=(await c.query('SELECT EXTRACT(EPOCH FROM $1::timestamp)::text AS epoch',[o.local_at])).rows[0].epoch;
+    const correction=o.schedule_type==='recurring'?`recurring-missed-${o.schedule_id}-${localEpoch}`:o.schedule_type==='manual'?`manual-missed-${o.schedule_id}`:`random-missed-${o.random_occurrence_id}`;
+    await c.query(`INSERT INTO guard_operational_patrol_observations(company_id,source_key,guard_id,site_id,session_id,schedule_id,schedule_type,random_occurrence_id,scheduled_at,missed_at,correction_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING`,[o.company_id,key,o.guard_id,o.site_id,o.id,o.schedule_id,o.schedule_type,o.random_occurrence_id,o.scheduled_utc,o.missed_utc,correction]);
+   }
+   const observations=await c.query(`SELECT o.*,COALESCE(ps.active,true) AS schedule_active,
+    EXISTS(SELECT 1 FROM patrol_logs pl WHERE pl.site_id=o.site_id AND ((o.random_occurrence_id IS NOT NULL AND pl.random_occurrence_id=o.random_occurrence_id) OR (o.random_occurrence_id IS NULL AND pl.schedule_id=o.schedule_id AND COALESCE(pl.schedule_type,'recurring')=o.schedule_type AND pl.scheduled_at=o.scheduled_at AT TIME ZONE COALESCE(co.timezone,'Europe/Athens')))) AS completed,
+    (SELECT pc.corrected_value FROM patrol_corrections pc WHERE pc.occurrence_key=o.correction_key AND pc.field_name='outcome' ORDER BY pc.corrected_at DESC,pc.id DESC LIMIT 1) AS correction,
+    o.missed_at<=NOW() AS missed
+    FROM guard_operational_patrol_observations o JOIN companies co ON co.id=o.company_id LEFT JOIN patrol_schedules ps ON ps.id=o.schedule_id
+    WHERE NOT EXISTS(SELECT 1 FROM guard_operational_history prior WHERE prior.company_id=o.company_id AND prior.guard_id=o.guard_id AND prior.source_type='patrol' AND prior.source_key=o.source_key) OR EXISTS(SELECT 1 FROM guard_operational_history h WHERE h.company_id=o.company_id AND h.guard_id=o.guard_id AND h.source_type='patrol' AND h.source_key=o.source_key AND h.ended_at IS NULL)
+    ORDER BY o.company_id,o.guard_id,o.scheduled_at`);
+   for(const o of observations.rows){budget();
+    const recovered=o.completed||['COMPLETED','COMPLETED_LATE'].includes(o.correction)||!o.schedule_active;
+    const closeReason=o.completed?'patrol_completed':o.correction?'patrol_outcome_corrected':'schedule_disabled';
+    await apply(c,o,'patrol',o.source_key,'PATROL_OVERDUE','attention','Patrol overdue',!recovered&&!o.missed,recovered?closeReason:'missed_boundary_reached',o.scheduled_at);
+    await apply(c,o,'patrol',o.source_key,'PATROL_MISSED','attention','Patrol not completed',!recovered&&o.missed,closeReason,o.missed_at);
+   }
+   await c.query('UPDATE guard_operational_runtime SET last_success_at=clock_timestamp(),ambiguous_patrols=$1,ambiguous_by_company=$2',[ambiguous,JSON.stringify(ambiguousByCompany)]);
+  }catch(error){logger.error('GUARD_OPERATIONAL_MONITOR_UNAVAILABLE',{code:/^[0-9A-Z]{5}$/.test(error.code||'')?error.code:'INTERNAL'});if(c)await c.query('UPDATE guard_operational_runtime SET last_failure_at=clock_timestamp()').catch(()=>{});}
+  finally{if(c){if(locked)await c.query("SELECT pg_advisory_unlock(hashtext('aegis:guard-operational-monitor'))").catch(()=>{});await c.query('RESET statement_timeout;RESET timezone').catch(()=>{});c.release();}running=false;}
+ }
+ async function current(companyId){
+  try{return await readOnly(pool,async c=>{
+   const runtime=(await c.query('SELECT *,clock_timestamp() AS now FROM guard_operational_runtime')).rows[0];
+   if(!runtime)return {status:'unavailable',rules:RULES};
+   const fresh=runtime.last_success_at&&new Date(runtime.now)-new Date(runtime.last_success_at)<=STALE_MS&&(!runtime.last_failure_at||runtime.last_failure_at<=runtime.last_success_at);
+   const rows=await c.query(`SELECT h.guard_id,h.guard_name,h.site_id,h.site_name,
+    bool_or(h.source_type='session') AS on_duty,
+    CASE WHEN bool_or(h.severity='critical') THEN 'critical' WHEN bool_or(h.severity='attention') THEN 'attention' ELSE 'normal' END AS severity,
+    COALESCE(jsonb_agg(jsonb_build_object('id',h.id,'reason_code',h.reason_code,'description',h.description,'severity',h.severity,'started_at',h.started_at,'source_started_at',h.source_started_at,'incident_id',h.incident_id,'site_id',h.site_id,'site_name',h.site_name,'session_id',h.session_id,'acknowledged_at',h.acknowledged_at,'duration_seconds',GREATEST(0,FLOOR(EXTRACT(EPOCH FROM(clock_timestamp()-h.started_at)))) ) ORDER BY CASE h.severity WHEN 'critical' THEN 0 ELSE 1 END,h.started_at) FILTER(WHERE h.severity<>'normal'),'[]') AS causes
+    FROM guard_operational_history h WHERE h.company_id=$1 AND h.ended_at IS NULL GROUP BY h.guard_id,h.guard_name,h.site_id,h.site_name ORDER BY h.site_id,h.guard_id`,[companyId]);
+   return {status:fresh?'ready':'stale',activated_at:runtime.activated_at,checked_at:runtime.last_success_at,stale_after_seconds:STALE_MS/1000,ambiguous_patrols:Number(runtime.ambiguous_by_company?.[companyId]||0),rules:RULES,guards:rows.rows};
+  });}catch{return {status:'unavailable',rules:RULES};}
+ }
+ return {reconcile,current,start(){if(!timer){reconcile();timer=setInterval(reconcile,MONITOR_MS);timer.unref?.();}},stop(){clearInterval(timer);timer=null;}};
+}
+module.exports={createGuardOperationalService,OCCURRENCES_SQL,RULES,MONITOR_MS,STALE_MS,readOnly,connectBounded};

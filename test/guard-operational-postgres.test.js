@@ -1,0 +1,144 @@
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),{randomUUID}=require('node:crypto'),{execFileSync}=require('node:child_process');
+const {Pool}=require('pg'),express=require('express');
+const {createGuardOperationalService,RULES,connectBounded,readOnly}=require('../operations/guard-operational');
+const {registerGuardOperationalRoutes}=require('../operations/guard-operational-routes');
+const url=process.env.TEST_DATABASE_URL;
+test('real PostgreSQL guard intelligence: durable concurrent sources, severity, patrols, permissions, history and restart',{skip:!url&&'TEST_DATABASE_URL required',timeout:120000},async t=>{
+ assert.ok(['localhost','127.0.0.1','::1'].includes(new URL(url).hostname),'isolated database only');
+ const admin=new Pool({connectionString:url}),schema='guard_ops_'+process.pid+'_'+Date.now();await admin.query(`CREATE SCHEMA ${schema}`);
+ const pool=new Pool({connectionString:url,options:`-c search_path=${schema}`,max:8});let server;
+ const svc=createGuardOperationalService({pool,logger:{error:()=>{}}});
+ try{
+  await pool.query(`CREATE TABLE companies(id integer PRIMARY KEY,timezone text);CREATE TABLE sites(id integer PRIMARY KEY,company_id integer REFERENCES companies(id),name text);CREATE TABLE guards(id integer PRIMARY KEY,company_id integer REFERENCES companies(id),full_name text,access_mode text DEFAULT 'standard');CREATE TABLE users(id integer PRIMARY KEY);
+   CREATE TABLE guard_sessions(id serial PRIMARY KEY,guard_id integer REFERENCES guards(id),site_id integer REFERENCES sites(id),login_time timestamp DEFAULT (NOW() AT TIME ZONE 'Europe/Athens'),logout_time timestamp,scheduled_shift_start timestamp,scheduled_shift_end timestamp);
+   CREATE TABLE incidents(id bigserial PRIMARY KEY,company_id integer,site_id integer,guard_ref integer,guard_session_id integer,trigger_time timestamptz DEFAULT NOW(),status text);
+   CREATE TABLE patrol_points(id integer PRIMARY KEY,active boolean DEFAULT true);CREATE TABLE patrol_schedules(id bigserial PRIMARY KEY,site_id integer,patrol_point_id integer,schedule_type text,active boolean DEFAULT true,created_at timestamptz DEFAULT NOW(),interval_hours integer,start_time time,scheduled_date date,scheduled_time time);
+   CREATE TABLE random_patrol_days(id bigint PRIMARY KEY,company_id integer,site_id integer,patrol_point_id integer,timezone text);CREATE TABLE random_patrol_occurrences(id bigint PRIMARY KEY,company_id integer,site_id integer,random_patrol_day_id bigint,scheduled_at timestamp);
+   CREATE TABLE patrol_logs(id bigserial PRIMARY KEY,site_id integer,guard_id integer,session_id integer,schedule_id bigint,schedule_type text,scheduled_at timestamp,random_occurrence_id bigint,completion_status text,patrol_time timestamptz DEFAULT NOW());
+   CREATE TABLE patrol_corrections(id bigserial PRIMARY KEY,occurrence_key text,field_name text,corrected_value text,corrected_at timestamptz DEFAULT NOW());
+   CREATE FUNCTION is_company_operational_at(integer,timestamp,text) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+   INSERT INTO companies VALUES(1,'Europe/Athens'),(2,'America/New_York');INSERT INTO sites VALUES(1,1,'North'),(2,1,'West'),(3,2,'Tenant Two');INSERT INTO guards VALUES(1,1,'Guard Alpha','standard'),(2,1,'Guard Beta','standard'),(3,2,'Other Tenant','standard');INSERT INTO users VALUES(1),(2);
+   INSERT INTO guard_sessions(id,guard_id,site_id,scheduled_shift_start,scheduled_shift_end) VALUES(10,1,1,(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '3 hours',(NOW() AT TIME ZONE 'Europe/Athens')+INTERVAL '3 hours'),(20,2,2,NULL,NULL),(30,3,3,NULL,NULL);
+   INSERT INTO incidents(company_id,site_id,guard_ref,status,trigger_time) VALUES(1,1,1,'active',NOW()-INTERVAL '2 days');`);
+  await pool.query(fs.readFileSync(path.join(__dirname,'../database/2026-12-05-guard-operational-intelligence.sql'),'utf8'));
+  await t.test('activation never invents pre-activation intervals; nullable legacy session uses explicit guard_ref',async()=>{
+   assert.equal((await pool.query('SELECT COUNT(*) FROM guard_operational_history')).rows[0].count,'0');await svc.reconcile();
+   const h=(await pool.query("SELECT * FROM guard_operational_history WHERE reason_code='PANIC_OPEN'")).rows[0];assert.ok(h);assert.equal(h.session_id,null);assert.ok(h.started_at>h.source_started_at);assert.ok(h.started_at>=(await pool.query('SELECT activated_at FROM guard_operational_runtime')).rows[0].activated_at);
+   await pool.query("UPDATE incidents SET status='resolved' WHERE id=1");await svc.reconcile();
+  });
+  let incidentId,attentionId;
+  await t.test('normal→Attention→Critical→Attention→normal; simultaneous reasons; real UTC durations',async()=>{
+   // Only the synthetic fixture activation is moved to exercise already-due slots.
+   await pool.query("UPDATE guard_operational_runtime SET activated_at=NOW()-INTERVAL '1 day',last_success_at=NULL");
+   await pool.query("INSERT INTO patrol_points VALUES(1,true);INSERT INTO patrol_schedules(site_id,patrol_point_id,schedule_type,scheduled_date,scheduled_time) SELECT 1,1,'manual',(NOW() AT TIME ZONE 'Europe/Athens')::date,((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '10 minutes')::time");
+   await svc.reconcile();await svc.reconcile();let current=await svc.current(1);assert.equal(current.status,'ready');assert.equal(current.guards.find(g=>g.guard_id===1).severity,'attention');
+   attentionId=(await pool.query("SELECT id FROM guard_operational_history WHERE reason_code='PATROL_OVERDUE' AND ended_at IS NULL")).rows[0].id;
+   incidentId=(await pool.query("INSERT INTO incidents(company_id,site_id,guard_ref,guard_session_id,status) VALUES(1,1,1,10,'active') RETURNING id")).rows[0].id;
+   await svc.reconcile();current=await svc.current(1);let guard=current.guards.find(g=>g.guard_id===1);assert.equal(guard.severity,'critical');assert.equal(guard.causes.length,2);
+   await pool.query("UPDATE incidents SET status='in_progress' WHERE id=$1",[incidentId]);await svc.reconcile();assert.equal((await svc.current(1)).guards.find(g=>g.guard_id===1).severity,'critical');
+   await pool.query("UPDATE incidents SET status='resolved' WHERE id=$1",[incidentId]);await svc.reconcile();assert.equal((await svc.current(1)).guards.find(g=>g.guard_id===1).severity,'attention');
+   await pool.query("INSERT INTO patrol_logs(site_id,guard_id,session_id,schedule_id,schedule_type,scheduled_at,completion_status) SELECT 1,1,10,id,'manual',scheduled_date+scheduled_time,'completed' FROM patrol_schedules WHERE id=1");await svc.reconcile();
+   await svc.reconcile();assert.equal((await svc.current(1)).guards.find(g=>g.guard_id===1).severity,'normal');
+   const h=(await pool.query('SELECT * FROM guard_operational_history WHERE id=$1',[attentionId])).rows[0];assert.ok(h.ended_at>=h.started_at);assert.equal(h.resolution_reason,'patrol_completed');
+  });
+  await t.test('Critical survives logout; no Site-only association; concurrent sources deduplicate',async()=>{
+   const row=(await pool.query("INSERT INTO incidents(company_id,site_id,guard_ref,guard_session_id,status) VALUES(1,1,1,10,'active') RETURNING id")).rows[0];incidentId=row.id;
+   await pool.query("UPDATE guard_sessions SET logout_time=NOW() WHERE id=10");await svc.reconcile();let g=(await svc.current(1)).guards.find(g=>g.guard_id===1);assert.equal(g.severity,'critical');assert.equal(g.on_duty,false);
+   await Promise.all(Array.from({length:12},()=>pool.query("UPDATE incidents SET status='in_progress' WHERE id=$1",[incidentId])));
+   await svc.reconcile();assert.equal((await pool.query("SELECT COUNT(*) FROM guard_operational_history WHERE incident_id=$1 AND ended_at IS NULL",[incidentId])).rows[0].count,'1');
+   await pool.query("INSERT INTO incidents(company_id,site_id,guard_ref,status) VALUES(1,1,NULL,'active'),(1,1,3,'active')");assert.equal((await svc.current(1)).guards.filter(g=>g.severity==='critical').length,1);assert.equal((await svc.current(2)).guards.filter(g=>g.severity==='critical').length,0);
+  });
+  let auth={user_id:1,username:'verified-admin',effective_company_id:1,permissions:['guards.view','guards.manage']};
+  const app=express();app.use(express.json());registerGuardOperationalRoutes({app,pool,service:svc,requireAuth:(req,_res,next)=>{req.auth=auth;next()}});
+  server=await new Promise(r=>{const s=app.listen(0,'127.0.0.1',()=>r(s))});const base='http://127.0.0.1:'+server.address().port;
+  const request=async(p,body)=>{const r=await fetch(base+p,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});return {status:r.status,data:await r.json()}};
+  const getCritical=async()=>(await pool.query("SELECT id FROM guard_operational_history WHERE incident_id=$1 AND ended_at IS NULL",[incidentId])).rows[0].id;
+  await t.test('acknowledge is not resolution; notes and verified actors are immutable/idempotent',async()=>{
+   const id=await getCritical(),key=randomUUID(),url='/guards/operational/history/'+id;
+   assert.equal((await request(url+'/acknowledge',{request_id:key})).status,200);assert.equal((await request(url+'/acknowledge',{request_id:key})).status,200);
+   assert.equal((await svc.current(1)).guards.find(g=>g.guard_id===1).severity,'critical');
+   assert.equal((await pool.query("SELECT COUNT(*) FROM guard_operational_actions WHERE history_id=$1 AND action='acknowledged'",[id])).rows[0].count,'1');
+   const n=randomUUID();assert.equal((await request(url+'/notes',{request_id:n,note:'<script>synthetic note</script>',actor_user_id:999})).status,200);assert.equal((await request(url+'/notes',{request_id:n,note:'<script>synthetic note</script>'})).status,200);assert.equal((await request(url+'/notes',{request_id:n,note:'different'})).status,409);
+   const a=(await pool.query("SELECT * FROM guard_operational_actions WHERE request_key=$1",[n])).rows[0];assert.equal(a.actor_user_id,1);assert.equal(a.actor_name,'verified-admin');
+   await assert.rejects(pool.query("UPDATE guard_operational_actions SET note='tamper' WHERE id=$1",[a.id]),/IMMUTABLE/);await assert.rejects(pool.query('DELETE FROM guard_operational_history WHERE id=$1',[id]),/IMMUTABLE/);
+   const ended=(await pool.query('SELECT ended_at FROM guard_operational_history WHERE id=$1',[id])).rows[0];assert.equal(ended.ended_at,null);
+  });
+  await t.test('tenant isolation, read-only preview, System Owner context restrictions and pagination',async()=>{
+   const id=await getCritical();auth={...auth,effective_company_id:2,user_id:2};assert.equal((await request('/guards/operational/history/'+id+'/notes',{request_id:randomUUID(),note:'denied'})).status,404);assert.ok((await request('/guards/operational/history?company_id=1')).data.items.every(h=>h.company_id===2&&h.guard_id===3));
+   auth={...auth,effective_company_id:1,user_id:1,access_mode:'read_only'};assert.equal((await request('/guards/operational/history/'+id+'/acknowledge',{request_id:randomUUID()})).status,403);
+   auth={...auth,access_mode:'standard',is_system_owner:true,tenant_context_active:true,tenant_context_can_mutate:false};assert.equal((await request('/guards/operational/history/'+id+'/notes',{request_id:randomUUID(),note:'denied'})).status,403);
+   auth={user_id:1,username:'viewer',effective_company_id:1,permissions:['guards.view']};assert.equal((await request('/guards/operational/history/'+id+'/notes',{request_id:randomUUID(),note:'denied'})).status,403);
+   const first=await request('/guards/operational/history?limit=2');assert.equal(first.data.items.length,2);assert.ok(first.data.next_cursor);const second=await request('/guards/operational/history?limit=2&cursor='+encodeURIComponent(first.data.next_cursor));assert.ok(!first.data.items.some(a=>second.data.items.some(b=>a.id===b.id)));
+   assert.equal((await request('/guards/operational/history?severity=critical&state=active')).data.items.length,1);assert.equal((await request('/guards/operational/history?limit=1000')).status,400);
+   auth={...auth,permissions:[]};assert.equal((await request('/guards/operational/history')).status,403);auth={...auth,permissions:['guards.view','guards.manage']};
+  });
+  await t.test('worker restart/concurrency retain ledger and never write on GET; stale telemetry is explicit',async()=>{
+   const second=createGuardOperationalService({pool,logger:{error:()=>{}}});await Promise.all([svc.reconcile(),second.reconcile()]);
+   const n=(await pool.query('SELECT COUNT(*) FROM guard_operational_history')).rows[0].count;await request('/guards/operational/history');await request('/guards/operational/current');assert.equal((await pool.query('SELECT COUNT(*) FROM guard_operational_history')).rows[0].count,n);
+   const child=execFileSync(process.execPath,['-e',`const{Pool}=require('pg');const{createGuardOperationalService}=require('./operations/guard-operational');const p=new Pool({connectionString:process.env.TEST_DATABASE_URL,options:'-c search_path=${schema}'});createGuardOperationalService({pool:p}).current(1).then(x=>{console.log(x.guards.some(g=>g.severity==='critical'));return p.end()})`],{cwd:path.join(__dirname,'..'),env:process.env,timeout:15000,encoding:'utf8'});assert.equal(child.trim(),'true');
+   await pool.query("UPDATE guard_operational_runtime SET last_success_at=NOW()-INTERVAL '10 minutes'");assert.equal((await svc.current(1)).status,'stale');await svc.reconcile();assert.equal((await svc.current(1)).status,'ready');
+   assert.ok(RULES.filter(r=>['GPS_STALE','HEARTBEAT_LOSS'].includes(r.code)).every(r=>!r.enabled));
+  });
+  await t.test('missed patrol and existing correction; ambiguous owner is never inferred; overnight/local time',async()=>{
+   await pool.query("UPDATE guard_sessions SET logout_time=NULL WHERE id=10;UPDATE guard_operational_runtime SET last_success_at=NULL;INSERT INTO patrol_schedules(site_id,patrol_point_id,schedule_type,scheduled_date,scheduled_time) SELECT 1,1,'manual',((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '130 minutes')::date,((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '130 minutes')::time");await svc.reconcile();
+   assert.equal((await pool.query("SELECT COUNT(*) FROM guard_operational_history WHERE reason_code='PATROL_MISSED' AND ended_at IS NULL")).rows[0].count,'1');
+   await pool.query("INSERT INTO patrol_corrections(occurrence_key,field_name,corrected_value) VALUES('manual-missed-2','outcome','COMPLETED')");await svc.reconcile();assert.equal((await pool.query("SELECT COUNT(*) FROM guard_operational_history WHERE reason_code='PATROL_MISSED' AND ended_at IS NULL")).rows[0].count,'0');
+   await pool.query("INSERT INTO guard_sessions(id,guard_id,site_id,scheduled_shift_start,scheduled_shift_end) SELECT 11,2,1,scheduled_shift_start,scheduled_shift_end FROM guard_sessions WHERE id=10;INSERT INTO patrol_schedules(site_id,patrol_point_id,schedule_type,scheduled_date,scheduled_time) SELECT 1,1,'manual',(NOW() AT TIME ZONE 'Europe/Athens')::date,((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '1 minute')::time");await svc.reconcile();assert.ok((await pool.query('SELECT ambiguous_patrols FROM guard_operational_runtime')).rows[0].ambiguous_patrols>0);assert.equal((await pool.query("SELECT COUNT(*) FROM guard_operational_patrol_observations WHERE schedule_id=3")).rows[0].count,'0');
+   assert.equal((await pool.query("SELECT guard_ops_source_utc('2026-12-05T23:30:00','Europe/Athens') AS t")).rows[0].t.toISOString(),'2026-12-05T21:30:00.000Z');assert.equal((await pool.query("SELECT guard_ops_source_utc('2026-12-06T01:30:00','Europe/Athens') AS t")).rows[0].t.toISOString(),'2026-12-05T23:30:00.000Z');
+  });
+  await t.test('source outbox preserves short incidents without ledger lock contention or sensitive content',async()=>{
+   const blocker=await pool.connect();await blocker.query('BEGIN');await blocker.query('SELECT pg_advisory_xact_lock(1,2)');
+   let event;
+   try{
+    const before=Date.now();event=(await pool.query("INSERT INTO incidents(company_id,site_id,guard_ref,guard_session_id,status) VALUES(1,2,2,20,'active') RETURNING id")).rows[0];
+    await pool.query("UPDATE incidents SET status='resolved' WHERE id=$1",[event.id]);assert.ok(Date.now()-before<1000,'no ledger advisory lock on source transactions');
+   }finally{await blocker.query('ROLLBACK');blocker.release();}
+   await svc.reconcile();const history=(await pool.query('SELECT * FROM guard_operational_history WHERE incident_id=$1',[event.id])).rows;
+   assert.equal(history.length,1);assert.ok(history[0].ended_at);assert.equal(history[0].resolution_reason,'incident_resolved');
+   const queue=(await pool.query("SELECT payload FROM guard_operational_source_events WHERE source_type='incident' ORDER BY id DESC LIMIT 1")).rows[0].payload;
+   assert.deepEqual(Object.keys(queue).sort(),['id','company_id','site_id','guard_ref','guard_session_id','trigger_time','status'].sort());
+   assert.equal((await pool.query('SELECT COUNT(*) FROM guard_operational_source_events WHERE processed_at IS NULL')).rows[0].count,'0');
+  });
+  await t.test('recurring and Random sources, completion and disabled schedules retain independent causes',async()=>{
+   await pool.query("UPDATE guard_sessions SET logout_time=NOW() WHERE id=11;UPDATE guard_sessions SET scheduled_shift_end=NOW() AT TIME ZONE 'Europe/Athens' WHERE id=11;UPDATE guard_operational_runtime SET last_success_at=NULL;");
+   await pool.query("INSERT INTO patrol_schedules(site_id,patrol_point_id,schedule_type,interval_hours,start_time,created_at) SELECT 1,1,'recurring',1,((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '20 minutes')::time,NOW();INSERT INTO random_patrol_days VALUES(100,1,1,1,'Europe/Athens');INSERT INTO random_patrol_occurrences VALUES(100,1,1,100,(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '15 minutes')");
+   // End the conflicting synthetic session's ownership before either occurrence.
+   await pool.query("UPDATE guard_sessions SET scheduled_shift_end=(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '1 hour' WHERE id=11");
+   await svc.reconcile();const obs=(await pool.query("SELECT * FROM guard_operational_patrol_observations WHERE schedule_type IN ('recurring','random')")).rows;assert.ok(obs.some(o=>o.schedule_type==='recurring'));assert.ok(obs.some(o=>o.schedule_type==='random'));
+   const random=obs.find(o=>o.schedule_type==='random');assert.ok((await pool.query("SELECT id FROM guard_operational_history WHERE source_key=$1 AND ended_at IS NULL",[random.source_key])).rowCount);
+   await pool.query("INSERT INTO patrol_logs(site_id,guard_id,session_id,random_occurrence_id,schedule_type,completion_status) VALUES(1,1,10,100,'random','completed')");await svc.reconcile();
+   assert.equal((await pool.query("SELECT id FROM guard_operational_history WHERE source_key=$1 AND ended_at IS NULL",[random.source_key])).rowCount,0);
+   await pool.query("UPDATE patrol_schedules SET active=false WHERE schedule_type='recurring'");await svc.reconcile();assert.equal((await pool.query("SELECT h.id FROM guard_operational_history h JOIN guard_operational_patrol_observations o ON o.company_id=h.company_id AND o.source_key=h.source_key WHERE o.schedule_type='recurring' AND h.ended_at IS NULL")).rowCount,0);
+  });
+  await t.test('history/action keyset pagination retains microsecond precision, malformed inputs denied',async()=>{
+   auth={user_id:1,username:'verified-admin',effective_company_id:1,permissions:['guards.view','guards.manage']};
+   let next='',ids=[];do{const r=await request('/guards/operational/history?limit=1'+(next?'&cursor='+encodeURIComponent(next):''));assert.equal(r.status,200);ids.push(...r.data.items.map(h=>h.id));next=r.data.next_cursor;}while(next);
+   assert.equal(ids.length,new Set(ids).size);assert.equal(ids.length,Number((await pool.query('SELECT COUNT(*) FROM guard_operational_history WHERE company_id=1')).rows[0].count));
+   assert.equal((await request('/guards/operational/history?cursor='+Buffer.from(JSON.stringify({id:1,at:null})).toString('base64url'))).status,400);
+   assert.equal((await request('/guards/operational/history?from=2026-12-06T00:00:00Z&to=2026-12-05T00:00:00Z')).status,400);
+   const id=await getCritical();for(let i=0;i<22;i++)await request('/guards/operational/history/'+id+'/notes',{request_id:randomUUID(),note:'Synthetic action '+i});
+   const h=(await request('/guards/operational/history?severity=critical&state=active')).data.items.find(h=>String(h.id)===String(id));assert.equal(h.actions.length,20);assert.equal(h.actions_more,true);
+   const older=(await request('/guards/operational/history/'+id+'/actions?before='+h.actions.at(-1).id)).data;assert.ok(older.items.length);assert.ok(!older.items.some(a=>h.actions.some(b=>a.id===b.id)));
+  });
+  await t.test('pool saturation and slow statements fail boundedly and release connections',async()=>{
+   const single=new Pool({connectionString:url,options:`-c search_path=${schema}`,max:1});const held=await single.connect();
+   try{const before=Date.now();await assert.rejects(connectBounded(single),/OPS_POOL_DEADLINE/);assert.ok(Date.now()-before<6500);}
+   finally{held.release();await new Promise(r=>setTimeout(r,25));}
+   assert.equal(single.idleCount,1);
+   try{await assert.rejects(readOnly(single,c=>c.query('SELECT pg_sleep(6)')),e=>e.code==='57014');assert.equal((await single.query('SELECT 1 AS ok')).rows[0].ok,1);}finally{await single.end();}
+  });
+  await t.test('isolated backup restores history, actions, runtime and pending source receipts',async()=>{
+   const bin=process.env.AEGIS_PG_BIN;if(!bin)throw new Error('AEGIS_PG_BIN required for restore rehearsal');
+   const temp=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'aegis-ops-restore-'));const archive=path.join(temp,'isolated.sql');
+   const restored=schema+'_restore';
+   try{
+    execFileSync(path.join(bin,'pg_dump'),['--dbname',url,'--schema',schema,'--inserts','--file',archive],{timeout:15000});
+    const sql=fs.readFileSync(archive,'utf8').replaceAll(schema,restored).split('\n').filter(l=>!l.startsWith('\\')).join('\n');
+    await admin.query(sql);
+    for(const table of ['guard_operational_history','guard_operational_actions','guard_operational_runtime','guard_operational_source_events']){
+     const before=(await pool.query('SELECT COUNT(*) FROM '+table)).rows[0].count;const after=(await admin.query('SELECT COUNT(*) FROM '+restored+'.'+table)).rows[0].count;assert.equal(after,before);
+    }
+   }finally{await admin.query('DROP SCHEMA IF EXISTS '+restored+' CASCADE');fs.rmSync(temp,{recursive:true,force:true});}
+  });
+ }finally{svc.stop();if(server)await new Promise(r=>server.close(r));await pool.end();await admin.query(`DROP SCHEMA ${schema} CASCADE`);await admin.end();}
+});

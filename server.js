@@ -7,6 +7,9 @@ const {sensitiveResponseCache, SAFE_ACCESS_LOG_FORMAT, safeRequestError} = requi
 const { Vonage } = require('@vonage/server-sdk');
 const pool = require("./db");
 const { readOpenIncidentCounts } = require("./incident-attention-counts");
+const { createGuardOperationalService } = require("./operations/guard-operational");
+const { registerGuardOperationalRoutes } = require("./operations/guard-operational-routes");
+const guardOperationalService = createGuardOperationalService({pool});
 const { createQuestionnaireRuntime } = require("./questionnaire/runtime");
 const { registerQuestionnaireRoutes } = require("./questionnaire/routes");
 const questionnaireRuntime = createQuestionnaireRuntime();
@@ -2833,6 +2836,8 @@ next();
 
 app.use(createTenantContextRouter({ pool, requireAuth }));
 
+registerGuardOperationalRoutes({app,pool,requireAuth,service:guardOperationalService});
+
 app.get("/auth/context", requireAuth, async (req, res) => {
   return res.json({
     status: "ok",
@@ -5203,6 +5208,7 @@ LEFT JOIN guards g
       return res.json({
         status: "ok",
         guards: result.rows,
+        operational: await guardOperationalService.current(req.auth.effective_company_id),
       });
     } catch (err) {
       console.error("Active guards error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
@@ -14841,6 +14847,7 @@ async function startBackend() {
   startScheduledShiftGenerator();
   startShiftDelayMonitor();
   systemStatusService.startMonitor();
+  guardOperationalService.start();
 
   setInterval(() => {
     refreshTemporaryAccessExpirations().catch((error) => {
