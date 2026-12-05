@@ -16,7 +16,7 @@ Development only. No merge, production migration, deployment or provider dispatc
 | HEARTBEAT_LOSS | Existing heartbeat is only freshness telemetry | DISABLED: no accepted prolonged-loss SLA accounting for background/locked screen |
 | GPS_STALE | Existing location timestamps | DISABLED: no accepted background/locked-screen GPS absence failure threshold |
 
-Operational severity is maximum of all active causes, separate from duty. No manual resolution endpoint is added. Acknowledge and notes record awareness/actions only. Ambiguous scheduled-session ownership is excluded, counted only within the authorized tenant and documented rather than guessed. An actual patrol completion satisfies the existing Site occurrence even if the scanning guard differs from the unique scheduled owner.
+Operational severity is maximum of all active causes, separate from duty. No manual resolution endpoint is added. Acknowledge and notes record awareness/actions only. Random days whose persisted timezone differs from the session wall-clock zone are excluded: this schema cannot prove their original session-zone ownership. Ambiguous scheduled-session ownership is excluded, counted only within the authorized tenant and documented rather than guessed. An actual patrol completion satisfies the existing Site occurrence even if the scanning guard differs from the unique scheduled owner.
 
 ## Persistence and independence
 

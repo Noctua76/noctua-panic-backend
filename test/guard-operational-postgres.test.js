@@ -105,6 +105,7 @@ test('real PostgreSQL guard intelligence: durable concurrent sources, severity, 
    // End the conflicting synthetic session's ownership before either occurrence.
    await pool.query("UPDATE guard_sessions SET scheduled_shift_end=(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '1 hour' WHERE id=11");
    await svc.reconcile();const obs=(await pool.query("SELECT * FROM guard_operational_patrol_observations WHERE schedule_type IN ('recurring','random')")).rows;assert.ok(obs.some(o=>o.schedule_type==='recurring'));assert.ok(obs.some(o=>o.schedule_type==='random'));
+   await pool.query("INSERT INTO random_patrol_days VALUES(101,1,1,1,'America/New_York');INSERT INTO random_patrol_occurrences VALUES(101,1,1,101,(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '5 minutes')");await svc.reconcile();assert.equal((await pool.query('SELECT COUNT(*) FROM guard_operational_patrol_observations WHERE random_occurrence_id=101')).rows[0].count,'0');
    const random=obs.find(o=>o.schedule_type==='random');assert.ok((await pool.query("SELECT id FROM guard_operational_history WHERE source_key=$1 AND ended_at IS NULL",[random.source_key])).rowCount);
    await pool.query("INSERT INTO patrol_logs(site_id,guard_id,session_id,random_occurrence_id,schedule_type,completion_status) VALUES(1,1,10,100,'random','completed')");await svc.reconcile();
    assert.equal((await pool.query("SELECT id FROM guard_operational_history WHERE source_key=$1 AND ended_at IS NULL",[random.source_key])).rowCount,0);

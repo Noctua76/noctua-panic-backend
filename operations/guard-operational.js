@@ -38,6 +38,9 @@ const OCCURRENCES_SQL = `
  FROM owners o JOIN random_patrol_occurrences rpo ON rpo.site_id=o.site_id AND rpo.company_id=o.company_id
  JOIN random_patrol_days rpd ON rpd.id=rpo.random_patrol_day_id AND rpd.company_id=rpo.company_id AND rpd.site_id=rpo.site_id
  JOIN patrol_points pp ON pp.id=rpd.patrol_point_id AND pp.active
+ -- A persisted Random day timezone differing from the session's current wall-clock
+ -- zone cannot establish reliable ownership. Do not silently reinterpret its slots.
+ WHERE COALESCE(rpd.timezone,'Europe/Athens')=o.tz
  ), scoped AS (
  SELECT *,local_at AT TIME ZONE tz AS scheduled_utc,
  LEAST(local_at+INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes',scheduled_shift_end) AT TIME ZONE tz AS missed_utc,
