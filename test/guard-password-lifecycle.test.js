@@ -259,7 +259,7 @@ test("guard reset is tenant-scoped and revokes sessions and push", () => {
   assert.match(serverSource, /s\.company_id = \$5/);
   assert.match(serverSource, /status = 'password_reset'/);
   assert.match(serverSource, /UPDATE push_subscriptions/);
-  assert.match(serverSource, /logout_time = \(NOW\(\) AT TIME ZONE 'Europe\/Athens'\)/);
+  assert.match(serverSource, /logout_time = CASE WHEN set_config\('aegis\.guard_logout_basis','Europe\/Athens@'\|\|md5\(current_query\(\)\),true\) IS NOT NULL THEN \(NOW\(\) AT TIME ZONE 'Europe\/Athens'\) END/);
   assert.match(serverSource, /commitGuardPasswordReset/);
 });
 

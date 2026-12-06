@@ -39,7 +39,7 @@ function createGuardOperationalService({pool,logger=console}) {
    locked=(await c.query("SELECT pg_try_advisory_lock(hashtext('aegis:guard-operational-monitor')) AS ok")).rows[0].ok;if(!locked)return;
    // Current, explicitly linked Panic sources go first, even with a large older
    // outbox/patrol backlog. The anti-join makes successive bounded batches progress.
-   const incidents=await c.query(`SELECT i.*,i.trigger_time::text AS trigger_time,i.guard_ref AS guard_id,i.guard_session_id AS session_id,
+   const incidents=await c.query(`SELECT i.*,guard_ops_source_time('incident','trigger_time',to_jsonb(i)->>'trigger_time',i.id::text)::text AS trigger_time,i.guard_ref AS guard_id,i.guard_session_id AS session_id,
     (SELECT MIN(e.captured_at)::text FROM guard_operational_source_events e WHERE e.source_type='incident' AND e.payload->>'id'=i.id::text AND e.payload->>'status'='active') AS captured_start
     FROM incidents i JOIN guards g ON g.id=i.guard_ref AND g.company_id=i.company_id AND g.access_mode='standard' JOIN sites s ON s.id=i.site_id AND s.company_id=i.company_id
     WHERE i.status IN ('active','in_progress') AND NOT EXISTS(SELECT 1 FROM guard_operational_history h WHERE h.company_id=i.company_id AND h.guard_id=i.guard_ref AND h.incident_id=i.id AND h.ended_at IS NULL)
@@ -57,18 +57,19 @@ function createGuardOperationalService({pool,logger=console}) {
       }else{
        const row=(await c.query("SELECT s.company_id,COALESCE(co.timezone,'Europe/Athens') AS tz FROM sites s JOIN companies co ON co.id=s.company_id WHERE s.id=$1",[p.site_id])).rows[0];
        if(row){
-        const sourceDate=async value=>value?(await c.query('SELECT guard_ops_source_utc($1,$2) ::text AS t',[String(value),row.tz])).rows[0].t:null;
+        const sourceDate=async field=>(await c.query('SELECT guard_ops_receipt_time($1::jsonb,$2,$3,$4)::text AS t',[JSON.stringify(p),field,event.source_type,event.id])).rows[0].t;
+        const scheduledDate=async value=>value?(await c.query('SELECT guard_ops_source_utc($1,$2)::text AS t',[String(value),row.tz])).rows[0].t:null;
         if(event.source_type==='incident'&&/^[0-9]+$/.test(String(p.guard_ref))&&Number(p.company_id)===row.company_id){
-         await apply(c,{...p,company_id:row.company_id,guard_id:Number(p.guard_ref),session_id:p.guard_session_id},'incident',p.id,'PANIC_OPEN','critical','Open Panic Alert',['active','in_progress'].includes(p.status),'incident_resolved',await sourceDate(p.trigger_time),p.id,{capturedAt:event.captured_at,endAt:await sourceDate(p.resolved_time),endBasis:p.resolved_time?'incident_resolution':null});
+         await apply(c,{...p,company_id:row.company_id,guard_id:Number(p.guard_ref),session_id:p.guard_session_id},'incident',p.id,'PANIC_OPEN','critical','Open Panic Alert',['active','in_progress'].includes(p.status),'incident_resolved',await sourceDate('trigger_time'),p.id,{capturedAt:event.captured_at,endAt:await sourceDate('resolved_time'),endBasis:p.resolved_time?'incident_resolution':null});
         }else if(event.source_type==='session'){
-         await apply(c,{...p,company_id:row.company_id,session_id:p.id},'session',p.id,'DUTY_SESSION','normal','Guard session',!p.logout_time,'session_ended',await sourceDate(p.login_time),null,{capturedAt:event.captured_at,endAt:await sourceDate(p.logout_time),endBasis:p.logout_time?'session_logout':null});
+         await apply(c,{...p,company_id:row.company_id,session_id:p.id},'session',p.id,'DUTY_SESSION','normal','Guard session',!p.logout_time,'session_ended',await sourceDate('login_time'),null,{capturedAt:event.captured_at,endAt:await sourceDate('logout_time'),endBasis:p.logout_time?'session_logout':null});
         }else if(event.source_type==='patrol'){
          const found=await c.query(`UPDATE guard_operational_patrol_observations SET evaluation_priority=0,next_evaluation_at=clock_timestamp() WHERE company_id=$1 AND site_id=$2 AND ((random_occurrence_id IS NOT NULL AND random_occurrence_id=$3) OR (random_occurrence_id IS NULL AND schedule_id=$4 AND schedule_type=$5 AND scheduled_at=$6::timestamp AT TIME ZONE $7)) RETURNING source_key`,[row.company_id,p.site_id,p.random_occurrence_id,p.schedule_id,p.schedule_type||'recurring',p.scheduled_at,row.tz]);
          if(!found.rowCount&&p.completion_status==='completed_late'){
-          const owner={...p,company_id:row.company_id,source_key:'log:'+p.id,scheduled_at:await sourceDate(p.scheduled_at)};
+          const owner={...p,company_id:row.company_id,source_key:'log:'+p.id,scheduled_at:await scheduledDate(p.scheduled_at)};
           if(await observationEligibility(c,owner)){
-          await apply(c,owner,'patrol','log:'+p.id,'PATROL_COMPLETED_LATE','attention','Late patrol completion confirmed',true,'late_completion_observed',await sourceDate(p.scheduled_at),null,{capturedAt:event.captured_at});
-          await apply(c,owner,'patrol','log:'+p.id,'PATROL_COMPLETED_LATE','attention','Late patrol completion confirmed',false,'late_completion_observed',null,null,{capturedAt:event.captured_at,endAt:await sourceDate(p.patrol_time),endBasis:'patrol_completion'});
+          await apply(c,owner,'patrol','log:'+p.id,'PATROL_COMPLETED_LATE','attention','Late patrol completion confirmed',true,'late_completion_observed',await scheduledDate(p.scheduled_at),null,{capturedAt:event.captured_at});
+          await apply(c,owner,'patrol','log:'+p.id,'PATROL_COMPLETED_LATE','attention','Late patrol completion confirmed',false,'late_completion_observed',null,null,{capturedAt:event.captured_at,endAt:await sourceDate('patrol_time'),endBasis:'patrol_completion'});
           }
          }
         }
@@ -78,26 +79,26 @@ function createGuardOperationalService({pool,logger=console}) {
      }catch(error){await c.query('ROLLBACK');throw error;}
     }
    }
-   const resolved=await c.query(`SELECT h.*,i.resolved_time::text AS resolved_time,(SELECT MIN(e.captured_at)::text FROM guard_operational_source_events e WHERE e.source_type='incident' AND e.payload->>'id'=i.id::text AND e.payload->>'status'='resolved') AS captured_end FROM guard_operational_history h JOIN incidents i ON i.id=h.incident_id AND i.company_id=h.company_id AND i.guard_ref=h.guard_id WHERE h.ended_at IS NULL AND h.source_type='incident' AND i.status='resolved' ORDER BY h.id LIMIT 200`);
+   const resolved=await c.query(`SELECT h.*,guard_ops_source_time('incident','resolved_time',to_jsonb(i)->>'resolved_time',i.id::text)::text AS resolved_time,(SELECT MIN(e.captured_at)::text FROM guard_operational_source_events e WHERE e.source_type='incident' AND e.payload->>'id'=i.id::text AND e.payload->>'status'='resolved') AS captured_end FROM guard_operational_history h JOIN incidents i ON i.id=h.incident_id AND i.company_id=h.company_id AND i.guard_ref=h.guard_id WHERE h.ended_at IS NULL AND h.source_type='incident' AND i.status='resolved' ORDER BY h.id LIMIT 200`);
    for(const h of resolved.rows){budget();await apply(c,h,'incident',h.source_key,'PANIC_OPEN','critical',h.description,false,'incident_resolved',null,null,{capturedAt:h.captured_end,endAt:h.resolved_time,endBasis:h.resolved_time?'incident_resolution':null});}
-   const sessions=await c.query(`SELECT gs.*,gs.id AS session_id,s.company_id,guard_ops_source_utc(gs.login_time::text,COALESCE(co.timezone,'Europe/Athens')) ::text AS source_login,(SELECT MIN(e.captured_at)::text FROM guard_operational_source_events e WHERE e.source_type='session' AND e.payload->>'id'=gs.id::text AND e.payload->>'logout_time' IS NULL) AS captured_start FROM guard_sessions gs JOIN sites s ON s.id=gs.site_id JOIN companies co ON co.id=s.company_id JOIN guards g ON g.id=gs.guard_id AND g.company_id=s.company_id AND g.access_mode='standard'
+   const sessions=await c.query(`SELECT gs.*,gs.id AS session_id,s.company_id,guard_ops_source_time('session','login_time',to_jsonb(gs)->>'login_time',gs.id::text) ::text AS source_login,(SELECT MIN(e.captured_at)::text FROM guard_operational_source_events e WHERE e.source_type='session' AND e.payload->>'id'=gs.id::text AND e.payload->>'logout_time' IS NULL) AS captured_start FROM guard_sessions gs JOIN sites s ON s.id=gs.site_id JOIN companies co ON co.id=s.company_id JOIN guards g ON g.id=gs.guard_id AND g.company_id=s.company_id AND g.access_mode='standard'
     WHERE gs.logout_time IS NULL AND (gs.scheduled_shift_end IS NULL OR gs.scheduled_shift_end+INTERVAL '15 minutes'>NOW() AT TIME ZONE 'Europe/Athens') AND NOT EXISTS(SELECT 1 FROM guard_operational_history h WHERE h.company_id=s.company_id AND h.guard_id=gs.guard_id AND h.source_type='session' AND h.source_key=gs.id::text AND h.ended_at IS NULL) ORDER BY gs.id LIMIT 200`);
    for(const gs of sessions.rows){budget();await apply(c,gs,'session',gs.id,'DUTY_SESSION','normal','Guard session',true,'session_ended',gs.source_login,null,{capturedAt:gs.captured_start});}
-   const ended=await c.query(`SELECT h.*,guard_ops_source_utc(gs.logout_time::text,COALESCE(co.timezone,'Europe/Athens')) ::text AS source_logout,(SELECT MIN(e.captured_at)::text FROM guard_operational_source_events e WHERE e.source_type='session' AND e.payload->>'id'=gs.id::text AND e.payload->>'logout_time' IS NOT NULL) AS captured_end FROM guard_operational_history h JOIN guard_sessions gs ON gs.id=h.session_id JOIN companies co ON co.id=h.company_id WHERE h.source_type='session' AND h.ended_at IS NULL AND (gs.logout_time IS NOT NULL OR gs.scheduled_shift_end+INTERVAL '15 minutes'<=NOW() AT TIME ZONE 'Europe/Athens') ORDER BY h.id LIMIT 200`);
+   const ended=await c.query(`SELECT h.*,guard_ops_source_time('session','logout_time',to_jsonb(gs)->>'logout_time',gs.id::text) ::text AS source_logout,(SELECT MIN(e.captured_at)::text FROM guard_operational_source_events e WHERE e.source_type='session' AND e.payload->>'id'=gs.id::text AND e.payload->>'logout_time' IS NOT NULL) AS captured_end FROM guard_operational_history h JOIN guard_sessions gs ON gs.id=h.session_id JOIN companies co ON co.id=h.company_id WHERE h.source_type='session' AND h.ended_at IS NULL AND (gs.logout_time IS NOT NULL OR gs.scheduled_shift_end+INTERVAL '15 minutes'<=NOW() AT TIME ZONE 'Europe/Athens') ORDER BY h.id LIMIT 200`);
    for(const h of ended.rows){budget();await apply(c,h,'session',h.source_key,'DUTY_SESSION','normal',h.description,false,'session_ended',null,null,{capturedAt:h.captured_end,endAt:h.source_logout,endBasis:h.source_logout?'session_logout':null});}
    work.discovery=await runDiscovery(c,budget,apply);work.discovered=work.discovery.generated;
    // Only due/woken observations are evaluated. Terminal or unchanged active
    // causes have no next due time. Latest corrections can wake either at any time.
    const observations=await c.query(`WITH due AS (SELECT * FROM guard_operational_patrol_observations WHERE next_evaluation_at<=clock_timestamp() ORDER BY evaluation_priority,next_evaluation_at,company_id,source_key LIMIT 200)
     SELECT o.*,COALESCE(ps.active,true) AS schedule_active,
-    completed.patrol_time::text AS completed_at,receipt.captured_at AS completed_captured_at,
+    completed.id IS NOT NULL AS completed_present,guard_ops_source_time('patrol','patrol_time',to_jsonb(completed)->>'patrol_time',completed.id::text)::text AS completed_at,receipt.captured_at AS completed_captured_at,
     (SELECT pc.corrected_value FROM patrol_corrections pc WHERE pc.company_id=o.company_id AND pc.site_id=o.site_id AND pc.occurrence_key=o.correction_key AND pc.field_name='outcome' ORDER BY pc.corrected_at DESC,pc.id DESC LIMIT 1) AS correction,
     o.missed_at<=NOW() AS missed FROM due o JOIN companies co ON co.id=o.company_id LEFT JOIN patrol_schedules ps ON ps.id=o.schedule_id
     LEFT JOIN LATERAL (SELECT pl.id,pl.patrol_time FROM patrol_logs pl WHERE pl.site_id=o.site_id AND ((o.random_occurrence_id IS NOT NULL AND pl.random_occurrence_id=o.random_occurrence_id) OR (o.random_occurrence_id IS NULL AND pl.schedule_id=o.schedule_id AND COALESCE(pl.schedule_type,'recurring')=o.schedule_type AND pl.scheduled_at=o.scheduled_at AT TIME ZONE COALESCE(co.timezone,'Europe/Athens'))) ORDER BY pl.patrol_time,pl.id LIMIT 1) completed ON true
     LEFT JOIN LATERAL (SELECT MIN(e.captured_at)::text AS captured_at FROM guard_operational_source_events e WHERE e.source_type='patrol' AND e.payload->>'id'=completed.id::text) receipt ON true ORDER BY o.evaluation_priority,o.next_evaluation_at,o.company_id,o.source_key`);
    for(const o of observations.rows){budget();await c.query('BEGIN');try{
     const valid=await observationEligibility(c,o);
-    const recovered=!valid||!o.schedule_active||(o.correction?['COMPLETED','COMPLETED_LATE'].includes(o.correction):!!o.completed_at);
+    const recovered=!valid||!o.schedule_active||(o.correction?['COMPLETED','COMPLETED_LATE'].includes(o.correction):o.completed_present);
     const missed=o.correction==='MISSED'||o.missed;
     const closeReason=!o.schedule_active?'schedule_disabled':!valid?'occurrence_ineligible_or_ownership_reassessed':o.correction?'patrol_outcome_corrected':'patrol_completed';
     const endAt=valid&&recovered&&!o.correction&&o.schedule_active?o.completed_at:null;const capturedAt=endAt?o.completed_captured_at:null;

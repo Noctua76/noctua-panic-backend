@@ -98,7 +98,7 @@ test('real PostgreSQL guard intelligence: durable concurrent sources, severity, 
    await svc.reconcile();const history=(await pool.query('SELECT * FROM guard_operational_history WHERE incident_id=$1',[event.id])).rows;
    assert.equal(history.length,1);assert.ok(history[0].ended_at);assert.equal(history[0].resolution_reason,'incident_resolved');
    const queue=(await pool.query("SELECT payload FROM guard_operational_source_events WHERE source_type='incident' ORDER BY id DESC LIMIT 1")).rows[0].payload;
-   assert.deepEqual(Object.keys(queue).sort(),['id','company_id','site_id','guard_ref','guard_session_id','trigger_time','resolved_time','status'].sort());
+   assert.deepEqual(Object.keys(queue).sort(),['id','company_id','site_id','guard_ref','guard_session_id','trigger_time','resolved_time','status','_time'].sort());
    await assert.rejects(pool.query("UPDATE guard_operational_source_events SET captured_at=NOW() WHERE id=(SELECT MAX(id) FROM guard_operational_source_events)"),/IMMUTABLE/);
    assert.equal((await pool.query('SELECT COUNT(*) FROM guard_operational_source_events WHERE processed_at IS NULL')).rows[0].count,'0');
   });

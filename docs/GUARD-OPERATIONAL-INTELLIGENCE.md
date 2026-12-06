@@ -141,3 +141,62 @@ Revalidation adds at most 200 final-observation checks per pass and at most one
 check per late-completion receipt within the existing 200 ordinary-receipt cap;
 each check uses indexed source lookups and at most two qualifying owner rows.
 Discovery `ownerCandidates` counts discovery only, not these final safety checks.
+
+### Production timestamp compatibility (2026-12-06)
+
+Authenticated production catalog inspection establishes PostgreSQL 18.6, database
+session timezone Etc/UTC and company timezone Europe/Athens. Incident trigger/end
+and patrol completion columns are naive `timestamp`; the existing writers use
+`timestamptz` inputs or `NOW()`, hence the writer database-session clock. Session
+login/logout and shift boundaries are also naive, but login explicitly writes
+Athens wall time and logout has four database-clock and four Athens-clock writers
+(seven server paths, one company shutdown path). Session column defaults alone
+cannot establish a particular legacy row's provenance.
+
+The existing writer expressions and predicates remain unchanged in meaning.
+Statement-bound transaction-local GUC markers annotate the eight logout writers
+and one login writer; their CASE expressions return the original NOW/Athens value.
+Markers are tied to md5(current_query()) and cannot carry over to a different
+statement in the same transaction. The additive outbox trigger records `_time`
+metadata: each field's real-change flag, verified UTC instant and clock basis.
+Naive incident/completion changes use the writer session timezone. Marked session
+changes use their explicit writer basis. Offset-bearing values remain instants.
+Ambiguous/nonexistent physical wall times and unproven session clocks stay Unknown.
+No source table timestamp is rewritten or normalized in place.
+
+The trigger still performs only its bounded temporal computation and receipt
+append; it does not read or lock the ledger or query earlier receipts on the
+critical source transaction. Five partial B-tree indexes retain true per-field
+change boundaries, including Unknown boundaries. Runtime receipt/reconciliation
+lookups seek the latest matching change; unchanged events cannot cause scans of
+an entity's receipt history. Receipt lookups are bounded by that receipt's ID, so
+later information cannot manufacture provenance for an earlier unknown event.
+A newer Unknown change takes precedence over an older verified equal raw value.
+
+Discovery keeps the existing schedule/calendar expressions, shift wall-clock
+ownership, missed thresholds and DST scheduling policy. Derived schedule boundaries
+are distinguished from physical event times. Reconciliation and the late-completion
+fallback use verified physical source clocks consistently. Completion existence is
+separate from timestamp certainty: a confirmed completion still closes its patrol
+assessment even when the exact physical completion time remains Unknown. Legacy
+uncertified session login/logout or pre-activation naive incident timestamps may
+therefore have null source instants; assessment timestamps and captured_at remain
+separate. An old Backend rollback that does not emit writer markers preserves
+capture/state recovery but cannot certify its mixed naive session clocks.
+
+Production-equivalent tests use naive UTC incident/completion columns, both mixed
+session writer expressions, winter/summer and overnight cases, explicit offsets,
+DST gaps/folds, short events, delayed envelopes, bounded-backlog closure, indexed
+clock history growth, eligibility/ownership and Panic-first preservation. The
+existing timestamptz fixture remains a compatibility regression, not production
+type evidence. Dashboard remains unchanged; Heartbeat/GPS rules remain disabled.
+
+Logical production backup and isolated restore succeeded inside the existing
+PostgreSQL volume with a consistent exported snapshot and all 61 table counts
+matching. The temporary restore database was removed; production remains at 19
+migrations with no operational-ledger tables. Dump mode600/directory700; no data
+was exported. This is a verified migration recovery artifact on the same volume,
+not independent-volume disaster recovery or an off-site encrypted backup. No plan
+upgrade or new infrastructure was provisioned. The sanitized receipt and script
+hash are included in the acceptance evidence. Obtain a fresh backup again if a
+later release requires a more current recovery point.

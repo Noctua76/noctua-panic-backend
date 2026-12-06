@@ -162,10 +162,65 @@ CREATE TABLE guard_operational_source_events (
 );
 CREATE INDEX guard_ops_pending_source ON guard_operational_source_events(source_type,id) WHERE processed_at IS NULL;
 CREATE INDEX guard_ops_capture_lookup ON guard_operational_source_events(source_type,(payload->>'id'),captured_at);
-CREATE FUNCTION guard_ops_enqueue() RETURNS trigger LANGUAGE plpgsql AS $$
+-- Offset-bearing values are instants. Naive values need a verified writer basis.
+-- Wall-clock physical events in a DST gap/fold are deliberately Unknown.
+CREATE FUNCTION guard_ops_time_decode(value text,zone text,wall boolean DEFAULT false) RETURNS timestamptz LANGUAGE plpgsql STABLE AS $$
+DECLARE instant timestamptz; local_value timestamp;
 BEGIN
+ IF value IS NULL THEN RETURN NULL; END IF;
+ IF value ~ '(Z|[+-][0-9]{2}:[0-9]{2})$' THEN RETURN value::timestamptz; END IF;
+ IF NULLIF(zone,'') IS NULL THEN RETURN NULL; END IF;
+ local_value:=value::timestamp;instant:=local_value AT TIME ZONE zone;
+ IF wall AND ((instant AT TIME ZONE zone)<>local_value OR EXISTS(
+  SELECT 1 FROM generate_series(-4,4) n WHERE n<>0 AND (instant+n*INTERVAL '30 minutes') AT TIME ZONE zone=local_value
+ )) THEN RETURN NULL; END IF;
+ RETURN instant;
+END $$;
+-- Each real field change (including Unknown) is an indexed boundary. Unchanged
+-- receipts do not make a lookup scan the entity's full receipt history.
+CREATE INDEX guard_ops_clock_trigger_time ON guard_operational_source_events(source_type,(payload->>'id'),(payload->>'trigger_time'),id DESC) WHERE payload#>>'{_time,trigger_time,changed}'='true';
+CREATE INDEX guard_ops_clock_resolved_time ON guard_operational_source_events(source_type,(payload->>'id'),(payload->>'resolved_time'),id DESC) WHERE payload#>>'{_time,resolved_time,changed}'='true';
+CREATE INDEX guard_ops_clock_login_time ON guard_operational_source_events(source_type,(payload->>'id'),(payload->>'login_time'),id DESC) WHERE payload#>>'{_time,login_time,changed}'='true';
+CREATE INDEX guard_ops_clock_logout_time ON guard_operational_source_events(source_type,(payload->>'id'),(payload->>'logout_time'),id DESC) WHERE payload#>>'{_time,logout_time,changed}'='true';
+CREATE INDEX guard_ops_clock_patrol_time ON guard_operational_source_events(source_type,(payload->>'id'),(payload->>'patrol_time'),id DESC) WHERE payload#>>'{_time,patrol_time,changed}'='true';
+CREATE FUNCTION guard_ops_source_time(kind text,field text,value text,source_id text,before_id bigint DEFAULT NULL) RETURNS timestamptz LANGUAGE plpgsql STABLE AS $$
+DECLARE canonical text;
+BEGIN
+ IF value IS NULL THEN RETURN NULL; END IF;
+ IF value ~ '(Z|[+-][0-9]{2}:[0-9]{2})$' THEN RETURN value::timestamptz; END IF;
+ IF field<>ALL(ARRAY['trigger_time','resolved_time','login_time','logout_time','patrol_time']) THEN RETURN NULL; END IF;
+ EXECUTE format('SELECT payload#>>%L FROM guard_operational_source_events WHERE source_type=$1 AND payload->>''id''=$2 AND payload->>%L=$3 AND payload#>>%L=''true'' %s ORDER BY id DESC LIMIT 1',
+ '{_time,'||field||',utc}',field,'{_time,'||field||',changed}',CASE WHEN before_id IS NULL THEN '' ELSE 'AND id<=$4' END)
+ INTO canonical USING kind,source_id,value,before_id;
+ RETURN guard_ops_time_decode(canonical,NULL);
+END $$;
+CREATE FUNCTION guard_ops_payload_time(p jsonb,field text) RETURNS timestamptz LANGUAGE sql STABLE AS $$
+ SELECT guard_ops_time_decode(COALESCE(p->'_time'->field->>'utc',CASE WHEN p->>field ~ '(Z|[+-][0-9]{2}:[0-9]{2})$' THEN p->>field END),NULL);
+$$;
+CREATE FUNCTION guard_ops_receipt_time(p jsonb,field text,kind text,receipt_id bigint) RETURNS timestamptz LANGUAGE sql STABLE AS $$
+ SELECT COALESCE(guard_ops_payload_time(p,field),CASE WHEN p#>>ARRAY['_time',field,'changed']='false' THEN guard_ops_source_time(kind,field,p->>field,p->>'id',receipt_id) END);
+$$;
+CREATE FUNCTION guard_ops_enqueue() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE p jsonb:=to_jsonb(NEW); previous jsonb; times jsonb:='{}'; field text; fields text[]; zone text; basis text; instant timestamptz; changed boolean;
+BEGIN
+ IF TG_OP='UPDATE' THEN previous:=to_jsonb(OLD); END IF;
+ fields:=CASE TG_ARGV[0] WHEN 'incident' THEN ARRAY['trigger_time','resolved_time'] WHEN 'session' THEN ARRAY['login_time','logout_time'] WHEN 'patrol' THEN ARRAY['patrol_time'] ELSE ARRAY[]::text[] END;
+ FOREACH field IN ARRAY fields LOOP
+  zone:=NULL;basis:='unknown';instant:=NULL;changed:=TG_OP='INSERT' OR p->field IS DISTINCT FROM previous->field;
+  IF TG_ARGV[0] IN ('incident','patrol') AND changed THEN zone:=current_setting('TimeZone');basis:='database-session:'||zone;
+  ELSIF TG_ARGV[0]='session' AND changed THEN
+   zone:=NULLIF(current_setting('aegis.guard_'||CASE field WHEN 'login_time' THEN 'login' ELSE 'logout' END||'_basis',true),'');
+   IF split_part(COALESCE(zone,''),'@',2)<>md5(current_query()) THEN zone:=NULL;ELSE zone:=split_part(zone,'@',1);END IF;
+   IF zone='database-session' THEN zone:=current_setting('TimeZone');basis:='database-session:'||zone;
+   ELSIF zone='Europe/Athens' THEN basis:='writer-wall:Europe/Athens';ELSE zone:=NULL; END IF;
+  END IF;
+  IF changed THEN instant:=guard_ops_time_decode(p->>field,zone,TG_ARGV[0]='session' AND basis='writer-wall:Europe/Athens');
+  END IF;
+  IF p->>field ~ '(Z|[+-][0-9]{2}:[0-9]{2})$' THEN basis:='explicit-offset'; END IF;
+  times:=times||jsonb_build_object(field,jsonb_build_object('changed',changed,'utc',instant,'basis',CASE WHEN instant IS NULL THEN 'unknown' ELSE basis END));
+ END LOOP;
  INSERT INTO guard_operational_source_events(source_type,payload)
- SELECT TG_ARGV[0],jsonb_object_agg(key,value)||CASE WHEN TG_ARGV[0]='session' THEN jsonb_build_object('_ownership_changed',TG_OP='INSERT' OR (to_jsonb(OLD)->'scheduled_shift_start',to_jsonb(OLD)->'scheduled_shift_end',to_jsonb(OLD)->'site_id',to_jsonb(OLD)->'guard_id') IS DISTINCT FROM (to_jsonb(NEW)->'scheduled_shift_start',to_jsonb(NEW)->'scheduled_shift_end',to_jsonb(NEW)->'site_id',to_jsonb(NEW)->'guard_id'),'_previous_window',CASE WHEN TG_OP='UPDATE' THEN jsonb_build_object('site_id',to_jsonb(OLD)->'site_id','scheduled_shift_start',to_jsonb(OLD)->'scheduled_shift_start','scheduled_shift_end',to_jsonb(OLD)->'scheduled_shift_end') ELSE NULL END) ELSE '{}'::jsonb END FROM jsonb_each(to_jsonb(NEW))
+ SELECT TG_ARGV[0],jsonb_object_agg(key,value)||CASE WHEN cardinality(fields)>0 THEN jsonb_build_object('_time',times) ELSE '{}'::jsonb END||CASE WHEN TG_ARGV[0]='session' THEN jsonb_build_object('_ownership_changed',TG_OP='INSERT' OR (to_jsonb(OLD)->'scheduled_shift_start',to_jsonb(OLD)->'scheduled_shift_end',to_jsonb(OLD)->'site_id',to_jsonb(OLD)->'guard_id') IS DISTINCT FROM (to_jsonb(NEW)->'scheduled_shift_start',to_jsonb(NEW)->'scheduled_shift_end',to_jsonb(NEW)->'site_id',to_jsonb(NEW)->'guard_id'),'_previous_window',CASE WHEN TG_OP='UPDATE' THEN jsonb_build_object('site_id',to_jsonb(OLD)->'site_id','scheduled_shift_start',to_jsonb(OLD)->'scheduled_shift_start','scheduled_shift_end',to_jsonb(OLD)->'scheduled_shift_end') ELSE NULL END) ELSE '{}'::jsonb END FROM jsonb_each(to_jsonb(NEW))
  WHERE key=ANY(CASE TG_ARGV[0]
  WHEN 'incident' THEN ARRAY['id','company_id','site_id','guard_ref','guard_session_id','trigger_time','resolved_time','status']
  WHEN 'correction' THEN ARRAY['id','company_id','site_id','occurrence_key','field_name','corrected_value','corrected_at']
