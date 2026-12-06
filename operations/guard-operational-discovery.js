@@ -65,7 +65,7 @@ async function registerSchedule(c,id){
  VALUES($1,$2,$3,$4,$5,$6,CASE WHEN $7 THEN clock_timestamp() ELSE NULL END)
  ON CONFLICT(schedule_id) DO UPDATE SET company_id=EXCLUDED.company_id,site_id=EXCLUDED.site_id,point_id=EXCLUDED.point_id,signature=EXCLUDED.signature,
  next_local_at=EXCLUDED.next_local_at,next_due_at=EXCLUDED.next_due_at
- WHERE guard_operational_discovery_jobs.signature<>EXCLUDED.signature`,[row.id,row.company_id,row.site_id,row.patrol_point_id,row.signature,row.floor_at,row.active&&row.point_active&&((row.schedule_type==='recurring'&&row.interval_hours>0&&row.start_time)||(row.schedule_type==='manual'&&row.scheduled_date&&row.scheduled_time))?true:false]);
+ WHERE guard_operational_discovery_jobs.signature<>EXCLUDED.signature`,[row.id,row.company_id,row.site_id,row.patrol_point_id,row.signature,row.floor_at,row.active&&row.point_active&&((row.schedule_type==='recurring'&&row.interval_hours>0&&row.start_time&&row.created_at)||(row.schedule_type==='manual'&&row.scheduled_date&&row.scheduled_time))?true:false]);
 }
 async function insertOccurrence(c,row){
  // The source identity stays compatible with the previously accepted ledger.

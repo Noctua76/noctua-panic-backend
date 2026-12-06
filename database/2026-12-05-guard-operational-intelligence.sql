@@ -146,7 +146,8 @@ BEGIN
  IF gs IS NOT NULL THEN PERFORM 1 FROM guard_sessions WHERE id=gs FOR SHARE; END IF;
  IF NOT guard_ops_owner_valid(c,g,s,gs,kind,incident) THEN RETURN NULL; END IF;
  SELECT full_name INTO guard_label FROM guards WHERE id=g;
- SELECT name INTO site_label FROM sites WHERE id=s;
+ SELECT COALESCE(name,'Unknown Site') INTO site_label FROM sites WHERE id=s;
+ IF guard_label IS NULL OR site_label IS NULL THEN RETURN NULL; END IF;
  END IF;
  SELECT * INTO h FROM guard_operational_history WHERE company_id=c AND guard_id=g AND source_type=kind AND source_key=source AND reason_code=reason AND site_id=s AND session_id IS NOT DISTINCT FROM gs AND ended_at IS NULL FOR UPDATE;
  IF active AND h.id IS NULL THEN

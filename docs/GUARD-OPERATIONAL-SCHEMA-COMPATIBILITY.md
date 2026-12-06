@@ -63,6 +63,9 @@ constraints, existing indexes and existing functions for every referenced source
 Companies, Sites, Guards, guard sessions, incidents, patrol points/schedules/logs/
 corrections, Random days/occurrences, company inactive intervals and Users.
 The migration runner's schema_migrations definition is restored unchanged.
+Nullable Site names are explicitly represented as Unknown Site without rewriting
+source rows. A recurring schedule with no authoritative created_at anchor is not
+expanded or repeatedly scheduled for discovery; no anchor is invented.
 
 Actual runtime reconciliation/discovery and HTTP history/action SQL are exercised
 using exclusively synthetic rows satisfying production constraints, including
