@@ -3667,7 +3667,7 @@ function pad2(value) {
   return String(value).padStart(2, "0");
 }
 
-const SHIFT_LOGIN_GRACE_MINUTES = 15;
+const { SHIFT_LOGIN_GRACE_MINUTES } = require('./operations/guard-shift-punctuality');
 
 function parseTimeToMinutes(value) {
   if (!value || !value.includes(":")) return null;
