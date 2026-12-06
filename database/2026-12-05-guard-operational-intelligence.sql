@@ -36,6 +36,7 @@ CREATE UNIQUE INDEX guard_ops_open_source ON guard_operational_history(company_i
 CREATE INDEX guard_ops_history_page ON guard_operational_history(company_id,started_at DESC,id DESC);
 CREATE INDEX guard_ops_guard_history ON guard_operational_history(company_id,guard_id,started_at DESC,id DESC);
 CREATE INDEX guard_ops_source_lookup ON guard_operational_history(company_id,guard_id,source_type,source_key);
+CREATE INDEX guard_ops_ownership_review ON guard_operational_history(id) WHERE ended_at IS NULL;
 CREATE INDEX guard_ops_active ON guard_operational_history(company_id,guard_id,severity) WHERE ended_at IS NULL;
 CREATE TABLE guard_operational_actions (
  id bigserial PRIMARY KEY, company_id integer NOT NULL,
@@ -67,7 +68,7 @@ CREATE INDEX guard_ops_schedule_observation ON guard_operational_patrol_observat
 -- Durable incremental source discovery. Source-table keysets and per-schedule
 -- slot cursors are distinct from assessment history and never imply prior UI state.
 CREATE TABLE guard_operational_discovery_progress(stream text PRIMARY KEY,last_id bigint NOT NULL DEFAULT 0);
-INSERT INTO guard_operational_discovery_progress(stream) VALUES('schedules'),('random');
+INSERT INTO guard_operational_discovery_progress(stream) VALUES('schedules'),('random'),('ownership');
 CREATE TABLE guard_operational_discovery_jobs(
  schedule_id bigint PRIMARY KEY,company_id integer NOT NULL,site_id integer NOT NULL,point_id bigint,
  signature text NOT NULL,next_local_at timestamp,next_due_at timestamptz,last_discovered_at timestamptz
@@ -121,20 +122,34 @@ BEGIN
 END $$;
 CREATE TRIGGER guard_ops_history_integrity BEFORE UPDATE OR DELETE ON guard_operational_history FOR EACH ROW EXECUTE FUNCTION guard_ops_history_integrity();
 
+-- Current ownership is derived only from the authoritative Guard -> Site -> Company
+-- relationship. Historic ledger ownership is immutable and never moved to a new tenant.
+CREATE FUNCTION guard_ops_owner_valid(c integer,g integer,s integer,gs integer,kind text,incident bigint DEFAULT NULL) RETURNS boolean LANGUAGE sql STABLE AS $$
+ SELECT EXISTS(SELECT 1 FROM guards guard JOIN sites owned ON owned.id=guard.site_id
+ JOIN sites source ON source.id=s AND source.company_id=c
+ WHERE guard.id=g AND owned.company_id=c AND guard.access_mode='standard'
+ AND (kind='incident' OR guard.site_id=s)
+ AND (gs IS NULL OR EXISTS(SELECT 1 FROM guard_sessions session WHERE session.id=gs AND session.guard_id=g AND session.site_id=s))
+ AND (kind<>'incident' OR EXISTS(SELECT 1 FROM incidents i WHERE i.id=incident AND i.company_id=c AND i.site_id=s AND i.guard_ref=g AND i.guard_session_id IS NOT DISTINCT FROM gs)));
+$$;
+
 CREATE FUNCTION guard_ops_apply(c integer,g integer,s integer,gs integer,kind text,source text,reason text,level text,detail text,active boolean,source_at timestamptz DEFAULT NULL,incident bigint DEFAULT NULL,closed_reason text DEFAULT 'source_recovered',captured timestamptz DEFAULT NULL,source_end timestamptz DEFAULT NULL,end_basis text DEFAULT NULL,start_basis text DEFAULT NULL) RETURNS bigint LANGUAGE plpgsql AS $$
 DECLARE h guard_operational_history; guard_label text; site_label text; observed timestamptz:=clock_timestamp();
 BEGIN
  -- One entity lock serializes concurrent reasons/actions without a platform-wide lock.
  PERFORM pg_advisory_xact_lock(c,g);
- -- Closing an existing patrol assessment remains possible after ownership/eligibility changes.
- -- Creation and every non-patrol path retain the original source authorization gates.
- IF active OR kind<>'patrol' THEN
- SELECT full_name INTO guard_label FROM guards WHERE id=g AND company_id=c AND access_mode='standard';
- SELECT name INTO site_label FROM sites WHERE id=s AND company_id=c;
- IF guard_label IS NULL OR site_label IS NULL THEN RETURN NULL; END IF;
- IF gs IS NOT NULL AND NOT EXISTS(SELECT 1 FROM guard_sessions WHERE id=gs AND guard_id=g AND site_id=s) THEN RETURN NULL; END IF;
+ -- Row-share locks serialize assessment creation with assignment/site ownership
+ -- changes. Closing an existing immutable attribution must remain possible after
+ -- ownership disappears; closure never creates or transfers an assessment.
+ IF active THEN
+ PERFORM 1 FROM guards WHERE id=g FOR SHARE;
+ PERFORM 1 FROM sites WHERE id IN (s,(SELECT site_id FROM guards WHERE id=g)) ORDER BY id FOR SHARE;
+ IF gs IS NOT NULL THEN PERFORM 1 FROM guard_sessions WHERE id=gs FOR SHARE; END IF;
+ IF NOT guard_ops_owner_valid(c,g,s,gs,kind,incident) THEN RETURN NULL; END IF;
+ SELECT full_name INTO guard_label FROM guards WHERE id=g;
+ SELECT name INTO site_label FROM sites WHERE id=s;
  END IF;
- SELECT * INTO h FROM guard_operational_history WHERE company_id=c AND guard_id=g AND source_type=kind AND source_key=source AND reason_code=reason AND ended_at IS NULL FOR UPDATE;
+ SELECT * INTO h FROM guard_operational_history WHERE company_id=c AND guard_id=g AND source_type=kind AND source_key=source AND reason_code=reason AND site_id=s AND session_id IS NOT DISTINCT FROM gs AND ended_at IS NULL FOR UPDATE;
  IF active AND h.id IS NULL THEN
   INSERT INTO guard_operational_history(company_id,guard_id,site_id,session_id,guard_name,site_name,operational_state,severity,reason_code,description,source_type,source_key,incident_id,source_started_at,source_start_basis,source_start_captured_at,started_at,observed_at)
   VALUES(c,g,s,gs,guard_label,site_label,CASE WHEN level='normal' THEN 'on_duty' ELSE level END,level,reason,detail,kind,source,incident,source_at,start_basis,captured,observed,observed) RETURNING * INTO h;
@@ -156,7 +171,7 @@ END $$;
 -- Transactional outbox: no operational-ledger locks or source queries on Panic,
 -- login/logout or QR completion. Source transaction only appends a small receipt.
 CREATE TABLE guard_operational_source_events (
- id bigserial PRIMARY KEY, source_type text NOT NULL CHECK(source_type IN ('incident','session','patrol','correction','schedule','random','point','company','interval','guard')),
+ id bigserial PRIMARY KEY, source_type text NOT NULL CHECK(source_type IN ('incident','session','patrol','correction','schedule','random','point','company','interval','guard','site')),
  payload jsonb NOT NULL, captured_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  processed_at timestamptz
 );
@@ -220,7 +235,7 @@ BEGIN
   times:=times||jsonb_build_object(field,jsonb_build_object('changed',changed,'utc',instant,'basis',CASE WHEN instant IS NULL THEN 'unknown' ELSE basis END));
  END LOOP;
  INSERT INTO guard_operational_source_events(source_type,payload)
- SELECT TG_ARGV[0],jsonb_object_agg(key,value)||CASE WHEN cardinality(fields)>0 THEN jsonb_build_object('_time',times) ELSE '{}'::jsonb END||CASE WHEN TG_ARGV[0]='session' THEN jsonb_build_object('_ownership_changed',TG_OP='INSERT' OR (to_jsonb(OLD)->'scheduled_shift_start',to_jsonb(OLD)->'scheduled_shift_end',to_jsonb(OLD)->'site_id',to_jsonb(OLD)->'guard_id') IS DISTINCT FROM (to_jsonb(NEW)->'scheduled_shift_start',to_jsonb(NEW)->'scheduled_shift_end',to_jsonb(NEW)->'site_id',to_jsonb(NEW)->'guard_id'),'_previous_window',CASE WHEN TG_OP='UPDATE' THEN jsonb_build_object('site_id',to_jsonb(OLD)->'site_id','scheduled_shift_start',to_jsonb(OLD)->'scheduled_shift_start','scheduled_shift_end',to_jsonb(OLD)->'scheduled_shift_end') ELSE NULL END) ELSE '{}'::jsonb END FROM jsonb_each(to_jsonb(NEW))
+ SELECT TG_ARGV[0],jsonb_object_agg(key,value)||CASE WHEN cardinality(fields)>0 THEN jsonb_build_object('_time',times) ELSE '{}'::jsonb END||CASE WHEN TG_ARGV[0]='guard' AND TG_OP='UPDATE' THEN jsonb_build_object('_previous_site_id',previous->'site_id') ELSE '{}'::jsonb END||CASE WHEN TG_ARGV[0]='session' THEN jsonb_build_object('_ownership_changed',TG_OP='INSERT' OR (to_jsonb(OLD)->'scheduled_shift_start',to_jsonb(OLD)->'scheduled_shift_end',to_jsonb(OLD)->'site_id',to_jsonb(OLD)->'guard_id') IS DISTINCT FROM (to_jsonb(NEW)->'scheduled_shift_start',to_jsonb(NEW)->'scheduled_shift_end',to_jsonb(NEW)->'site_id',to_jsonb(NEW)->'guard_id'),'_previous_window',CASE WHEN TG_OP='UPDATE' THEN jsonb_build_object('site_id',to_jsonb(OLD)->'site_id','scheduled_shift_start',to_jsonb(OLD)->'scheduled_shift_start','scheduled_shift_end',to_jsonb(OLD)->'scheduled_shift_end') ELSE NULL END) ELSE '{}'::jsonb END FROM jsonb_each(to_jsonb(NEW))
  WHERE key=ANY(CASE TG_ARGV[0]
  WHEN 'incident' THEN ARRAY['id','company_id','site_id','guard_ref','guard_session_id','trigger_time','resolved_time','status']
  WHEN 'correction' THEN ARRAY['id','company_id','site_id','occurrence_key','field_name','corrected_value','corrected_at']
@@ -229,12 +244,13 @@ BEGIN
  WHEN 'point' THEN ARRAY['id','active']
  WHEN 'company' THEN ARRAY['id','timezone']
  WHEN 'interval' THEN ARRAY['id','company_id','started_at','ended_at']
- WHEN 'guard' THEN ARRAY['id','company_id','access_mode']
+ WHEN 'guard' THEN ARRAY['id','site_id','access_mode']
+ WHEN 'site' THEN ARRAY['id','company_id']
  WHEN 'session' THEN ARRAY['id','guard_id','site_id','login_time','logout_time','scheduled_shift_start','scheduled_shift_end']
  ELSE ARRAY['id','site_id','guard_id','session_id','schedule_id','schedule_type','scheduled_at','random_occurrence_id','completion_status','patrol_time'] END);
  RETURN NEW;
 END $$;
-CREATE TRIGGER guard_ops_incident_source AFTER INSERT OR UPDATE OF status ON incidents FOR EACH ROW EXECUTE FUNCTION guard_ops_enqueue('incident');
+CREATE TRIGGER guard_ops_incident_source AFTER INSERT OR UPDATE OF status,guard_ref,guard_session_id,site_id,company_id ON incidents FOR EACH ROW EXECUTE FUNCTION guard_ops_enqueue('incident');
 CREATE TRIGGER guard_ops_session_source AFTER INSERT OR UPDATE OF logout_time,scheduled_shift_start,scheduled_shift_end,site_id,guard_id ON guard_sessions FOR EACH ROW EXECUTE FUNCTION guard_ops_enqueue('session');
 CREATE TRIGGER guard_ops_patrol_source AFTER INSERT ON patrol_logs FOR EACH ROW EXECUTE FUNCTION guard_ops_enqueue('patrol');
 
@@ -257,4 +273,5 @@ CREATE TRIGGER guard_ops_random_discovery AFTER INSERT ON random_patrol_occurren
 CREATE TRIGGER guard_ops_point_discovery AFTER UPDATE OF active ON patrol_points FOR EACH ROW WHEN (OLD.active IS DISTINCT FROM NEW.active) EXECUTE FUNCTION guard_ops_enqueue('point');
 CREATE TRIGGER guard_ops_company_discovery AFTER UPDATE OF timezone ON companies FOR EACH ROW WHEN (OLD.timezone IS DISTINCT FROM NEW.timezone) EXECUTE FUNCTION guard_ops_enqueue('company');
 CREATE TRIGGER guard_ops_interval_discovery AFTER INSERT OR UPDATE ON company_inactive_intervals FOR EACH ROW EXECUTE FUNCTION guard_ops_enqueue('interval');
-CREATE TRIGGER guard_ops_guard_discovery AFTER UPDATE OF access_mode,company_id ON guards FOR EACH ROW WHEN ((OLD.access_mode,OLD.company_id) IS DISTINCT FROM (NEW.access_mode,NEW.company_id)) EXECUTE FUNCTION guard_ops_enqueue('guard');
+CREATE TRIGGER guard_ops_guard_discovery AFTER UPDATE OF access_mode,site_id ON guards FOR EACH ROW WHEN ((OLD.access_mode,OLD.site_id) IS DISTINCT FROM (NEW.access_mode,NEW.site_id)) EXECUTE FUNCTION guard_ops_enqueue('guard');
+CREATE TRIGGER guard_ops_site_discovery AFTER UPDATE OF company_id ON sites FOR EACH ROW WHEN (OLD.company_id IS DISTINCT FROM NEW.company_id) EXECUTE FUNCTION guard_ops_enqueue('site');

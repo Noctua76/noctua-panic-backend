@@ -41,10 +41,21 @@ function createGuardOperationalService({pool,logger=console}) {
    // outbox/patrol backlog. The anti-join makes successive bounded batches progress.
    const incidents=await c.query(`SELECT i.*,guard_ops_source_time('incident','trigger_time',to_jsonb(i)->>'trigger_time',i.id::text)::text AS trigger_time,i.guard_ref AS guard_id,i.guard_session_id AS session_id,
     (SELECT MIN(e.captured_at)::text FROM guard_operational_source_events e WHERE e.source_type='incident' AND e.payload->>'id'=i.id::text AND e.payload->>'status'='active') AS captured_start
-    FROM incidents i JOIN guards g ON g.id=i.guard_ref AND g.company_id=i.company_id AND g.access_mode='standard' JOIN sites s ON s.id=i.site_id AND s.company_id=i.company_id
+    FROM incidents i JOIN guards g ON g.id=i.guard_ref AND g.access_mode='standard' JOIN sites owned ON owned.id=g.site_id AND owned.company_id=i.company_id JOIN sites s ON s.id=i.site_id AND s.company_id=i.company_id
     WHERE i.status IN ('active','in_progress') AND NOT EXISTS(SELECT 1 FROM guard_operational_history h WHERE h.company_id=i.company_id AND h.guard_id=i.guard_ref AND h.incident_id=i.id AND h.ended_at IS NULL)
     ORDER BY i.trigger_time DESC,i.id DESC LIMIT 200`);
    for(const i of incidents.rows){budget();await apply(c,i,'incident',i.id,'PANIC_OPEN','critical','Open Panic Alert',true,'source_recovered',i.trigger_time,i.id,{capturedAt:i.captured_start});work.critical++;}
+   // Bound cleanup independently of receipt age. Invalid ownership cannot keep
+   // an active attribution; its immutable history remains in the original tenant.
+   const ownership=await c.query(`WITH candidates AS MATERIALIZED (
+    SELECT h.* FROM guard_operational_history h WHERE h.ended_at IS NULL
+    AND h.id>(SELECT last_id FROM guard_operational_discovery_progress WHERE stream='ownership') ORDER BY h.id LIMIT 200)
+    SELECT h.*,guard_ops_owner_valid(h.company_id,h.guard_id,h.site_id,h.session_id,h.source_type,h.incident_id) AS owner_valid FROM candidates h ORDER BY h.id`);
+   const invalid=ownership.rows.filter(h=>!h.owner_valid);work.ownershipReviewed=ownership.rowCount;
+   // Durable round-robin keyset bounds validation before ownership joins. Keep
+   // the cursor unchanged on failure so idempotent cleanup retries safely.
+   for(const h of invalid){budget();await apply(c,h,h.source_type,h.source_key,h.reason_code,h.severity,h.description,false,'ownership_invalidated');}
+   await c.query("UPDATE guard_operational_discovery_progress SET last_id=$1 WHERE stream='ownership'",[ownership.rowCount<BATCH_SIZE?0:ownership.rows.at(-1).id]);
    for(const critical of [true,false]){
     const pending=await c.query(`SELECT *,captured_at::text AS captured_at FROM guard_operational_source_events WHERE processed_at IS NULL AND ${critical?"source_type='incident'":"source_type<>'incident'"} ORDER BY ${critical?'id':"CASE WHEN source_type IN ('correction','schedule') THEN 0 ELSE 1 END,id"} LIMIT 200`);
     for(const event of pending.rows){budget();await c.query('BEGIN');
@@ -81,7 +92,7 @@ function createGuardOperationalService({pool,logger=console}) {
    }
    const resolved=await c.query(`SELECT h.*,guard_ops_source_time('incident','resolved_time',to_jsonb(i)->>'resolved_time',i.id::text)::text AS resolved_time,(SELECT MIN(e.captured_at)::text FROM guard_operational_source_events e WHERE e.source_type='incident' AND e.payload->>'id'=i.id::text AND e.payload->>'status'='resolved') AS captured_end FROM guard_operational_history h JOIN incidents i ON i.id=h.incident_id AND i.company_id=h.company_id AND i.guard_ref=h.guard_id WHERE h.ended_at IS NULL AND h.source_type='incident' AND i.status='resolved' ORDER BY h.id LIMIT 200`);
    for(const h of resolved.rows){budget();await apply(c,h,'incident',h.source_key,'PANIC_OPEN','critical',h.description,false,'incident_resolved',null,null,{capturedAt:h.captured_end,endAt:h.resolved_time,endBasis:h.resolved_time?'incident_resolution':null});}
-   const sessions=await c.query(`SELECT gs.*,gs.id AS session_id,s.company_id,guard_ops_source_time('session','login_time',to_jsonb(gs)->>'login_time',gs.id::text) ::text AS source_login,(SELECT MIN(e.captured_at)::text FROM guard_operational_source_events e WHERE e.source_type='session' AND e.payload->>'id'=gs.id::text AND e.payload->>'logout_time' IS NULL) AS captured_start FROM guard_sessions gs JOIN sites s ON s.id=gs.site_id JOIN companies co ON co.id=s.company_id JOIN guards g ON g.id=gs.guard_id AND g.company_id=s.company_id AND g.access_mode='standard'
+   const sessions=await c.query(`SELECT gs.*,gs.id AS session_id,s.company_id,guard_ops_source_time('session','login_time',to_jsonb(gs)->>'login_time',gs.id::text) ::text AS source_login,(SELECT MIN(e.captured_at)::text FROM guard_operational_source_events e WHERE e.source_type='session' AND e.payload->>'id'=gs.id::text AND e.payload->>'logout_time' IS NULL) AS captured_start FROM guard_sessions gs JOIN sites s ON s.id=gs.site_id JOIN companies co ON co.id=s.company_id JOIN guards g ON g.id=gs.guard_id AND g.site_id=gs.site_id AND g.access_mode='standard'
     WHERE gs.logout_time IS NULL AND (gs.scheduled_shift_end IS NULL OR gs.scheduled_shift_end+INTERVAL '15 minutes'>NOW() AT TIME ZONE 'Europe/Athens') AND NOT EXISTS(SELECT 1 FROM guard_operational_history h WHERE h.company_id=s.company_id AND h.guard_id=gs.guard_id AND h.source_type='session' AND h.source_key=gs.id::text AND h.ended_at IS NULL) ORDER BY gs.id LIMIT 200`);
    for(const gs of sessions.rows){budget();await apply(c,gs,'session',gs.id,'DUTY_SESSION','normal','Guard session',true,'session_ended',gs.source_login,null,{capturedAt:gs.captured_start});}
    const ended=await c.query(`SELECT h.*,guard_ops_source_time('session','logout_time',to_jsonb(gs)->>'logout_time',gs.id::text) ::text AS source_logout,(SELECT MIN(e.captured_at)::text FROM guard_operational_source_events e WHERE e.source_type='session' AND e.payload->>'id'=gs.id::text AND e.payload->>'logout_time' IS NOT NULL) AS captured_end FROM guard_operational_history h JOIN guard_sessions gs ON gs.id=h.session_id JOIN companies co ON co.id=h.company_id WHERE h.source_type='session' AND h.ended_at IS NULL AND (gs.logout_time IS NOT NULL OR gs.scheduled_shift_end+INTERVAL '15 minutes'<=NOW() AT TIME ZONE 'Europe/Athens') ORDER BY h.id LIMIT 200`);
@@ -109,7 +120,7 @@ function createGuardOperationalService({pool,logger=console}) {
    }catch(error){await c.query('ROLLBACK');throw error;}}
    const pending=(await c.query('SELECT EXISTS(SELECT 1 FROM guard_operational_source_events WHERE processed_at IS NULL) OR EXISTS(SELECT 1 FROM guard_operational_patrol_observations WHERE next_evaluation_at<=clock_timestamp()) AS pending')).rows[0].pending;
    const discoveryPending=(await c.query(BACKLOG_SQL)).rows[0].pending;
-   const backlog=pending||discoveryPending||[incidents,resolved,sessions,ended].some(r=>r.rowCount===BATCH_SIZE);
+   const backlog=pending||discoveryPending||invalid.length===BATCH_SIZE||[incidents,resolved,sessions,ended].some(r=>r.rowCount===BATCH_SIZE);
    await c.query('UPDATE guard_operational_runtime SET last_success_at=clock_timestamp(),work_backlog=$1,last_work=$2',[backlog,JSON.stringify(work)]);
    return work;
   }catch(error){logger.error('GUARD_OPERATIONAL_MONITOR_UNAVAILABLE',{code:/^[0-9A-Z]{5}$/.test(error.code||'')?error.code:'INTERNAL'});if(c)await c.query('UPDATE guard_operational_runtime SET last_failure_at=clock_timestamp()').catch(()=>{});}
@@ -122,7 +133,7 @@ function createGuardOperationalService({pool,logger=console}) {
    const rows=await c.query(`SELECT h.guard_id,h.guard_name,h.site_id,h.site_name,bool_or(h.source_type='session') AS on_duty,
     CASE WHEN bool_or(h.severity='critical') THEN 'critical' WHEN bool_or(h.severity='attention') THEN 'attention' ELSE 'normal' END AS severity,
     COALESCE(jsonb_agg(jsonb_build_object('id',h.id,'reason_code',h.reason_code,'description',h.description,'severity',h.severity,'started_at',h.started_at,'observed_at',h.observed_at,'source_started_at',h.source_started_at,'source_start_basis',h.source_start_basis,'source_start_captured_at',h.source_start_captured_at,'incident_id',h.incident_id,'site_id',h.site_id,'site_name',h.site_name,'session_id',h.session_id,'acknowledged_at',h.acknowledged_at,'assessment_duration_seconds',GREATEST(0,FLOOR(EXTRACT(EPOCH FROM(clock_timestamp()-h.started_at)))),'duration_seconds',GREATEST(0,FLOOR(EXTRACT(EPOCH FROM(clock_timestamp()-h.started_at)))) ) ORDER BY CASE h.severity WHEN 'critical' THEN 0 ELSE 1 END,h.started_at) FILTER(WHERE h.severity<>'normal'),'[]') AS causes
-    FROM guard_operational_history h WHERE h.company_id=$1 AND h.ended_at IS NULL GROUP BY h.guard_id,h.guard_name,h.site_id,h.site_name ORDER BY h.site_id,h.guard_id`,[companyId]);
+    FROM guard_operational_history h WHERE h.company_id=$1 AND h.ended_at IS NULL AND guard_ops_owner_valid(h.company_id,h.guard_id,h.site_id,h.session_id,h.source_type,h.incident_id) GROUP BY h.guard_id,h.guard_name,h.site_id,h.site_name ORDER BY h.site_id,h.guard_id`,[companyId]);
    const ambiguous=Number((await c.query(COVERAGE_SQL,[companyId])).rows[0]?.ambiguous_patrols||0);
    return {status:fresh?'ready':'stale',activated_at:runtime.activated_at,checked_at:runtime.last_success_at,stale_after_seconds:STALE_MS/1000,ambiguous_patrols:ambiguous,coverage:{status:ambiguous?'limited':'no_known_ambiguity',ambiguous_patrols:ambiguous,checked_at:runtime.last_success_at},rules:RULES,guards:rows.rows};
   });}catch{return {status:'unavailable',rules:RULES};}

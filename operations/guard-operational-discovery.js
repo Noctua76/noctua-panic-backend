@@ -21,7 +21,7 @@ const OCCURRENCES_SQL=`WITH source AS MATERIALIZED (
 // Coverage is maintained by per-occurrence deltas; no historical scan at read time.
 const COVERAGE_SQL='SELECT ambiguous_patrols FROM guard_operational_coverage_totals WHERE company_id=$1';
 const OWNERS_SQL=`SELECT gs.id AS session_id,gs.guard_id,gs.scheduled_shift_end::text AS scheduled_shift_end
- FROM guard_sessions gs JOIN guards g ON g.id=gs.guard_id AND g.company_id=$1 AND g.access_mode='standard'
+ FROM guard_sessions gs JOIN guards g ON g.id=gs.guard_id AND g.site_id=gs.site_id AND g.access_mode='standard' JOIN sites owned ON owned.id=g.site_id AND owned.company_id=$1
  WHERE gs.site_id=$2 AND gs.scheduled_shift_start IS NOT NULL AND gs.scheduled_shift_end>gs.scheduled_shift_start
  AND tsrange(gs.scheduled_shift_start,GREATEST(gs.scheduled_shift_start,gs.scheduled_shift_end),'[)') @> $3::timestamp LIMIT 2`;
 
@@ -58,7 +58,7 @@ async function observationEligibility(c,o){
 async function registerSchedule(c,id){
  const row=(await c.query(`SELECT ps.*,s.company_id,COALESCE(co.timezone,'Europe/Athens') AS tz,pp.active AS point_active,
  r.activated_at AT TIME ZONE COALESCE(co.timezone,'Europe/Athens') ::text AS floor_at,
- md5(jsonb_build_array(ps.site_id,ps.patrol_point_id,ps.schedule_type,ps.active,ps.created_at,ps.start_time,ps.interval_hours,ps.scheduled_date,ps.scheduled_time,co.timezone,pp.active)::text) AS signature
+ md5(jsonb_build_array(s.company_id,ps.site_id,ps.patrol_point_id,ps.schedule_type,ps.active,ps.created_at,ps.start_time,ps.interval_hours,ps.scheduled_date,ps.scheduled_time,co.timezone,pp.active)::text) AS signature
  FROM patrol_schedules ps JOIN sites s ON s.id=ps.site_id JOIN companies co ON co.id=s.company_id JOIN patrol_points pp ON pp.id=ps.patrol_point_id CROSS JOIN guard_operational_runtime r WHERE ps.id=$1`,[id])).rows[0];
  if(!row){await c.query('UPDATE guard_operational_discovery_jobs SET next_due_at=NULL WHERE schedule_id=$1',[id]);return;}
  await c.query(`INSERT INTO guard_operational_discovery_jobs(schedule_id,company_id,site_id,point_id,signature,next_local_at,next_due_at)
@@ -105,7 +105,13 @@ async function handleDiscoveryEvent(c,event){
  }else if(event.source_type==='point'||event.source_type==='company'){
   const scope=event.source_type,id=p.id;await enqueueRescan(c,key+'registry','schedules',scope,id);await enqueueRescan(c,key+'facts','occurrences',scope,id);
  }else if(event.source_type==='interval')await enqueueRescan(c,key,'occurrences','company',p.company_id);
- else if(event.source_type==='guard')await enqueueRescan(c,key,'guard_sessions','guard',p.id);
+ else if(event.source_type==='guard'){
+  await enqueueRescan(c,key,'guard_sessions','guard',p.id);
+  for(const [suffix,site] of [['old',p._previous_site_id],['new',p.site_id]])if(site)await enqueueRescan(c,key+suffix,'occurrences','site',site);
+ }else if(event.source_type==='site'){
+  await enqueueRescan(c,key+'registry','schedules','site',p.id);
+  await enqueueRescan(c,key+'facts','occurrences','site',p.id);
+ }
 }
 async function bootstrap(c,budget,work){
  for(const [stream,table] of [['schedules','patrol_schedules'],['random','random_patrol_occurrences']]){

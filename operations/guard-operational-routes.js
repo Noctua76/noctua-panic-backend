@@ -25,7 +25,7 @@ function registerGuardOperationalRoutes({app,pool,requireAuth,service}){
   if(q.severity&&!['normal','attention','critical'].includes(q.severity))throw bad(400,'INVALID_SEVERITY');
   if(q.state&&!['active','completed'].includes(q.state))throw bad(400,'INVALID_STATE');
   if(String(q.guard||'').length>120||String(q.site||'').length>120)throw bad(400,'FILTER_TOO_LONG');
-  const params=[companyId],where=['h.company_id=$1'];
+  const params=[companyId],where=['h.company_id=$1',"(h.ended_at IS NOT NULL OR guard_ops_owner_valid(h.company_id,h.guard_id,h.site_id,h.session_id,h.source_type,h.incident_id))"];
   const add=(sql,v)=>{params.push(v);where.push(sql.replace('?',`$${params.length}`));};
   if(q.guard_id)add('h.guard_id=?',integer(q.guard_id));
   if(q.site_id)add('h.site_id=?',integer(q.site_id));
