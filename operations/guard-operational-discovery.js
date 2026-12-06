@@ -44,9 +44,12 @@ async function occurrenceEligibility(c,o){
  return {facts,eligible,owners};
 }
 async function observationEligibility(c,o){
- const coordinate=(await c.query(`SELECT COALESCE(occ.local_at,$3::timestamptz AT TIME ZONE COALESCE(co.timezone,'Europe/Athens'))::text AS local_at,
-  COALESCE(occ.timezone,co.timezone,'Europe/Athens') AS timezone
-  FROM companies co LEFT JOIN guard_operational_occurrences occ ON occ.company_id=co.id AND occ.source_key=$2 WHERE co.id=$1`,[o.company_id,o.source_key,o.scheduled_at])).rows[0];
+ const coordinate=(await c.query(`SELECT COALESCE(occ.local_at,rpo.scheduled_at,$3::timestamptz AT TIME ZONE COALESCE(co.timezone,'Europe/Athens'))::text AS local_at,
+  COALESCE(occ.timezone,rpd.timezone,co.timezone,'Europe/Athens') AS timezone
+  FROM companies co LEFT JOIN guard_operational_occurrences occ ON occ.company_id=co.id AND occ.source_key=$2
+  LEFT JOIN random_patrol_occurrences rpo ON rpo.id=$4 AND rpo.company_id=co.id AND rpo.site_id=$5
+  LEFT JOIN random_patrol_days rpd ON rpd.id=rpo.random_patrol_day_id AND rpd.company_id=co.id AND rpd.site_id=$5
+  WHERE co.id=$1`,[o.company_id,o.source_key,o.scheduled_at,o.random_occurrence_id,o.site_id])).rows[0];
  if(!coordinate)return false;
  const {facts,eligible,owners}=await occurrenceEligibility(c,{...o,...coordinate});
  return eligible&&facts.schedule_active&&owners.length===1&&Number(owners[0].session_id)===Number(o.session_id)&&Number(owners[0].guard_id)===Number(o.guard_id);

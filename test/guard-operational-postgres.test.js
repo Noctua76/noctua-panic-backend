@@ -181,6 +181,11 @@ test('real PostgreSQL guard intelligence: durable concurrent sources, severity, 
    await pool.query("UPDATE guards SET access_mode='read_only' WHERE id=901");await correct();await settle();assert.equal(await active(),0,'guard loses eligible access mode');
    await pool.query("UPDATE guards SET access_mode='standard' WHERE id=901");await settle();assert.equal(await active(),1);
    await pool.query('UPDATE guard_sessions SET guard_id=900 WHERE id=901');await correct();await settle();assert.equal(await active(),1);assert.equal((await pool.query("SELECT guard_id FROM guard_operational_history WHERE site_id=900 AND ended_at IS NULL")).rows[0].guard_id,900,'same-session ownership reassignment closes prior guard assessment');
+   // Random completion receipts may omit scheduled_at; verify against their
+   // authoritative occurrence before discovery creates an observation.
+   await pool.query("INSERT INTO random_patrol_days VALUES(900,1,900,900,'Europe/Athens'),(901,1,900,900,'America/New_York');INSERT INTO random_patrol_occurrences VALUES(900,1,900,900,(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '3 minutes'),(901,1,900,901,(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '3 minutes')");
+   const randomLogs=(await pool.query("INSERT INTO patrol_logs(site_id,guard_id,session_id,random_occurrence_id,schedule_type,completion_status) VALUES(900,900,901,900,'random','completed_late'),(900,900,901,901,'random','completed_late') RETURNING id,random_occurrence_id")).rows;
+   await settle();for(const log of randomLogs)assert.equal((await pool.query('SELECT COUNT(*) FROM guard_operational_history WHERE source_key=$1',['log:'+log.id])).rows[0].count,log.random_occurrence_id==='900'?'1':'0','Random late fallback uses source coordinate and validated timezone');
    await pool.query('UPDATE patrol_points SET active=false WHERE id=900');await correct();await settle();assert.equal(await active(),0,'disabled point cannot be reactivated by receipt');
    await pool.query('UPDATE patrol_points SET active=true WHERE id=900');await settle();assert.equal(await active(),1);
    await pool.query("UPDATE patrol_schedules SET active=false WHERE id=9000000");await correct();await settle();assert.equal(await active(),0);
