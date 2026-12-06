@@ -10,24 +10,15 @@ function date(value){if(!value)return null;if(!/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d
 function cursor(value){if(!value)return null;try{const d=JSON.parse(Buffer.from(value,'base64url').toString());date(d.at);if(!d.at)throw new Error('INVALID_CURSOR');return [d.at,integer(d.id,Number.MAX_SAFE_INTEGER)];}catch{throw bad(400,'INVALID_CURSOR');}}
 function pageSize(value){return value===undefined?20:integer(value,50);}
 
-function registerGuardOperationalRoutes({app,pool,requireAuth,service}){
- const route=(fn,permission='guards.view')=>[requireAuth,async(req,res)=>{
-  try{
-   if(!allowed(req.auth,permission))throw bad(403,'PERMISSION_DENIED');
-   const companyId=tenant(req);
-   if(permission==='guards.manage'&&(req.auth.access_mode==='read_only'||(req.auth.tenant_context_active&&!req.auth.tenant_context_can_mutate)))throw bad(403,'READ_ONLY_ACCESS');
-   res.set('Cache-Control','no-store');await fn(req,res,companyId);
-  }catch(e){res.status(e.status||503).json({status:'error',code:e.code&&e.status?e.code:'GUARD_OPERATIONAL_UNAVAILABLE'});}
- }];
- app.get('/guards/operational/current',...route(async(_req,res,c)=>res.json({status:'ok',operational:await service.current(c)})));
- app.get('/guards/operational/history',...route(async(req,res,companyId)=>{
-  const q=req.query,limit=pageSize(q.limit),after=cursor(q.cursor),from=date(q.from),to=date(q.to);
+function buildHistoryQuery(q,companyId,options={}){
+ const limit=options.limit||pageSize(q.limit),after=options.ignoreCursor?null:cursor(q.cursor),from=date(q.from),to=date(q.to);
   if(from&&to&&from>to)throw bad(400,'INVALID_UTC_RANGE');
   if(q.severity&&!['normal','attention','critical'].includes(q.severity))throw bad(400,'INVALID_SEVERITY');
   if(q.state&&!['active','completed'].includes(q.state))throw bad(400,'INVALID_STATE');
   if(String(q.guard||'').length>120||String(q.site||'').length>120)throw bad(400,'FILTER_TOO_LONG');
   const params=[companyId],where=['h.company_id=$1',"(h.ended_at IS NOT NULL OR guard_ops_owner_valid(h.company_id,h.guard_id,h.site_id,h.session_id,h.source_type,h.incident_id))"];
   const add=(sql,v)=>{params.push(v);where.push(sql.replace('?',`$${params.length}`));};
+  if(options.historyId)add('h.id=?',integer(options.historyId,Number.MAX_SAFE_INTEGER));
   if(q.guard_id)add('h.guard_id=?',integer(q.guard_id));
   if(q.site_id)add('h.site_id=?',integer(q.site_id));
   if(q.guard)add("h.guard_name ILIKE '%'||?||'%'",q.guard);
@@ -38,12 +29,28 @@ function registerGuardOperationalRoutes({app,pool,requireAuth,service}){
   if(to)add('h.started_at<=?::timestamptz',to);
   if(after){params.push(...after);where.push(`(h.started_at,h.id)<($${params.length-1}::timestamptz,$${params.length}::bigint)`);}
   params.push(limit+1);
-  const result=await readOnly(pool,async c=>c.query(`SELECT h.*,${SESSION_SNAPSHOT_FIELDS},to_char(h.started_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS page_started_at,GREATEST(0,FLOOR(EXTRACT(EPOCH FROM(COALESCE(h.ended_at,clock_timestamp())-h.started_at))))::double precision AS duration_seconds,
+  return {sql:`SELECT h.*,${SESSION_SNAPSHOT_FIELDS},to_char(h.started_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS page_started_at,GREATEST(0,FLOOR(EXTRACT(EPOCH FROM(COALESCE(h.ended_at,clock_timestamp())-h.started_at))))::double precision AS duration_seconds,
    GREATEST(0,FLOOR(EXTRACT(EPOCH FROM(COALESCE(h.ended_at,clock_timestamp())-h.started_at))))::double precision AS assessment_duration_seconds,
    CASE WHEN h.source_ended_at>=h.source_started_at THEN EXTRACT(EPOCH FROM(h.source_ended_at-h.source_started_at))::double precision END AS source_duration_seconds,
    CASE WHEN h.source_end_captured_at>=h.source_start_captured_at THEN EXTRACT(EPOCH FROM(h.source_end_captured_at-h.source_start_captured_at))::double precision END AS captured_transition_duration_seconds,
-   COALESCE((SELECT jsonb_agg(a ORDER BY a.id DESC) FROM (SELECT id,action,at,actor_name,note,state FROM guard_operational_actions WHERE company_id=h.company_id AND history_id=h.id ORDER BY id DESC LIMIT 20) a),'[]') AS actions, (SELECT COUNT(*)>20 FROM guard_operational_actions WHERE company_id=h.company_id AND history_id=h.id) AS actions_more
-   FROM guard_operational_history h ${SESSION_SNAPSHOT_JOIN} WHERE ${where.join(' AND ')} ORDER BY h.started_at DESC,h.id DESC LIMIT $${params.length}`,params));
+   ${options.withActions===false?"'[]'::jsonb AS actions,false AS actions_more":`COALESCE((SELECT jsonb_agg(a ORDER BY a.id DESC) FROM (SELECT id,action,at,actor_name,note,state FROM guard_operational_actions WHERE company_id=h.company_id AND history_id=h.id ORDER BY id DESC LIMIT 20) a),'[]') AS actions, (SELECT COUNT(*)>20 FROM guard_operational_actions WHERE company_id=h.company_id AND history_id=h.id) AS actions_more`}
+   FROM guard_operational_history h ${SESSION_SNAPSHOT_JOIN} WHERE ${where.join(' AND ')} ORDER BY h.started_at DESC,h.id DESC LIMIT $${params.length}`,params};
+}
+
+function registerGuardOperationalRoutes({app,pool,requireAuth,service,reporting={}}){
+ const route=(fn,permission='guards.view')=>[requireAuth,async(req,res)=>{
+  try{
+   if(!allowed(req.auth,permission))throw bad(403,'PERMISSION_DENIED');
+   const companyId=tenant(req);
+   if(permission==='guards.manage'&&(req.auth.access_mode==='read_only'||(req.auth.tenant_context_active&&!req.auth.tenant_context_can_mutate)))throw bad(403,'READ_ONLY_ACCESS');
+   res.set('Cache-Control','no-store');await fn(req,res,companyId);
+  }catch(e){res.status(e.status||503).json({status:'error',code:e.code&&e.status?e.code:'GUARD_OPERATIONAL_UNAVAILABLE'});}
+ }];
+ require('../reports/guard-operational-report').registerGuardOperationalReports({app,pool,route,buildHistoryQuery,...reporting});
+ app.get('/guards/operational/current',...route(async(_req,res,c)=>res.json({status:'ok',operational:await service.current(c)})));
+ app.get('/guards/operational/history',...route(async(req,res,companyId)=>{
+  const limit=pageSize(req.query.limit),built=buildHistoryQuery(req.query,companyId);
+  const result=await readOnly(pool,c=>c.query(built.sql,built.params));
   const more=result.rows.length>limit,rows=result.rows.slice(0,limit).map(h=>{const {shift_snapshot,...safe}=h;return {...safe,...(h.source_type==='session'?{shift:shiftPunctuality(h)}:{})};}),last=rows.at(-1);
   res.json({status:'ok',items:rows,next_cursor:more?Buffer.from(JSON.stringify({at:last.page_started_at,id:last.id})).toString('base64url'):null});
  }));
@@ -77,4 +84,4 @@ function registerGuardOperationalRoutes({app,pool,requireAuth,service}){
  app.post('/guards/operational/history/:id/acknowledge',...route((req,res,c)=>mutate(req,res,c,'acknowledge'),'guards.manage'));
  app.post('/guards/operational/history/:id/notes',...route((req,res,c)=>mutate(req,res,c,'note'),'guards.manage'));
 }
-module.exports={registerGuardOperationalRoutes};
+module.exports={registerGuardOperationalRoutes,buildHistoryQuery};

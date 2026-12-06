@@ -19,9 +19,9 @@ async function connectBounded(pool) {
   try {return await Promise.race([pending,new Promise((_,reject)=>{timer=setTimeout(()=>{expired=true;reject(new Error('OPS_POOL_DEADLINE'));},5000);})]);}
   finally {clearTimeout(timer);}
 }
-async function readOnly(pool,fn) {
+async function readOnly(pool,fn,snapshot=false) {
  const c=await connectBounded(pool);
- try {await c.query('BEGIN READ ONLY');await c.query("SET LOCAL statement_timeout='5s'");const out=await fn(c);await c.query('COMMIT');return out;}
+ try {await c.query(snapshot?'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY':'BEGIN READ ONLY');await c.query("SET LOCAL statement_timeout='5s'");const out=await fn(c);await c.query('COMMIT');return out;}
  catch(e){await c.query('ROLLBACK').catch(()=>{});throw e;}finally{c.release();}
 }
 async function apply(c,row,kind,key,reason,severity,description,active,resolution='source_recovered',sourceAt=null,incidentId=null,temporal={}) {
