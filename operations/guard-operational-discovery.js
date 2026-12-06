@@ -2,7 +2,7 @@ const {PATROL_TIMING}=require('../patrol/lifecycle');
 const BATCH_SIZE=200;
 // The only series is an integer series bounded BEFORE expansion, not a series
 // spanning activation..now. A schedule's durable cursor supplies its next slot.
-const OCCURRENCES_SQL=`WITH source AS MATERIALIZED (
+const OCCURRENCE_BOUNDS_SQL=`WITH source AS MATERIALIZED (
  SELECT ps.*,s.company_id,COALESCE(co.timezone,'Europe/Athens') AS tz,pp.active AS point_active,
  r.activated_at AT TIME ZONE COALESCE(co.timezone,'Europe/Athens') ::text AS floor_at,
  (ps.created_at AT TIME ZONE COALESCE(co.timezone,'Europe/Athens'))::date+ps.start_time AS anchor
@@ -12,7 +12,8 @@ const OCCURRENCES_SQL=`WITH source AS MATERIALIZED (
  SELECT *,CASE WHEN schedule_type='recurring' AND interval_hours>0 THEN
  anchor+GREATEST(0,CEIL(EXTRACT(EPOCH FROM(GREATEST(floor_at,$2::timestamp)-anchor))/(interval_hours*3600))) * (interval_hours||' hours')::interval
  ELSE scheduled_date+scheduled_time END AS first_at FROM source
-), slots AS (
+)`;
+const OCCURRENCES_SQL=`${OCCURRENCE_BOUNDS_SQL}, slots AS (
  SELECT b.*,first_at+n*(interval_hours||' hours')::interval AS local_at FROM bounds b
  CROSS JOIN LATERAL generate_series(0,CASE WHEN b.schedule_type='recurring' AND b.interval_hours>0 AND b.first_at<=NOW() AT TIME ZONE b.tz THEN LEAST($3::int-1,FLOOR(EXTRACT(EPOCH FROM((NOW() AT TIME ZONE b.tz)-b.first_at))/(b.interval_hours*3600))::int) ELSE -1 END) n
  WHERE schedule_type='recurring'
@@ -152,10 +153,15 @@ async function schedules(c,budget,work){
  for(const job of jobs){if(!remaining)break;budget();await c.query('BEGIN');try{
   const rows=(await c.query(OCCURRENCES_SQL,[job.schedule_id,job.next_local_at,remaining])).rows;
   for(const row of rows){budget();const result=await insertOccurrence(c,row);work.generated+=result.rowCount;work.slotsExpanded++;}
-  // Future cursor is computed arithmetically, never by constructing history.
-  await c.query(`WITH s AS (SELECT ps.*,COALESCE(co.timezone,'Europe/Athens') tz FROM patrol_schedules ps JOIN sites si ON si.id=ps.site_id JOIN companies co ON co.id=si.company_id WHERE ps.id=$1), next AS (
-   SELECT CASE WHEN schedule_type='recurring' AND interval_hours>0 THEN COALESCE($2::timestamp,next_local_at)+(CASE WHEN $2 IS NULL THEN 0 ELSE 1 END)*(interval_hours||' hours')::interval ELSE scheduled_date+scheduled_time END AS at,s.* FROM s JOIN guard_operational_discovery_jobs j ON j.schedule_id=s.id
-  ) UPDATE guard_operational_discovery_jobs j SET next_local_at=n.at,next_due_at=CASE WHEN NOT n.active THEN NULL WHEN n.schedule_type='manual' AND n.at<=NOW() AT TIME ZONE n.tz THEN NULL ELSE GREATEST(clock_timestamp(),n.at AT TIME ZONE n.tz) END,last_discovered_at=clock_timestamp() FROM next n WHERE j.schedule_id=n.id`,[job.schedule_id,rows.at(-1)?.local_at||null]);
+  // An empty page can mean the first eligible slot is still in the future.
+  // Reuse the exact discovery bounds instead of retaining the activation floor.
+  // Existing persisted floor cursors therefore heal on their next normal pass.
+  // Only a nonempty page advances beyond its last consumed source coordinate.
+  await c.query(`${OCCURRENCE_BOUNDS_SQL}, next AS (
+   SELECT CASE WHEN schedule_type='recurring' AND interval_hours>0 THEN
+    CASE WHEN $3::timestamp IS NULL THEN first_at ELSE $3::timestamp+(interval_hours||' hours')::interval END
+    ELSE scheduled_date+scheduled_time END AS at,bounds.* FROM bounds
+  ) UPDATE guard_operational_discovery_jobs j SET next_local_at=COALESCE(n.at,j.next_local_at),next_due_at=CASE WHEN NOT n.active OR n.at IS NULL THEN NULL WHEN n.schedule_type='manual' AND n.at<=NOW() AT TIME ZONE n.tz THEN NULL ELSE GREATEST(clock_timestamp(),n.at AT TIME ZONE n.tz) END,last_discovered_at=clock_timestamp() FROM next n WHERE j.schedule_id=n.id`,[job.schedule_id,job.next_local_at,rows.at(-1)?.local_at||null]);
   await c.query('COMMIT');remaining-=Math.max(1,rows.length);work.scheduleJobs++;
  }catch(e){await c.query('ROLLBACK');throw e;}}
 }
