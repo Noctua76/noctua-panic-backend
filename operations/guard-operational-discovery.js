@@ -25,6 +25,33 @@ const OWNERS_SQL=`SELECT gs.id AS session_id,gs.guard_id,gs.scheduled_shift_end:
  WHERE gs.site_id=$2 AND gs.scheduled_shift_start IS NOT NULL AND gs.scheduled_shift_end>gs.scheduled_shift_start
  AND tsrange(gs.scheduled_shift_start,GREATEST(gs.scheduled_shift_start,gs.scheduled_shift_end),'[)') @> $3::timestamp LIMIT 2`;
 
+// Revalidate authoritative facts at the final write boundary as well as discovery.
+// A receipt is a wake-up signal, never proof of current eligibility/ownership.
+async function occurrenceEligibility(c,o){
+ const facts=(await c.query(`SELECT COALESCE(co.timezone,'Europe/Athens') AS company_tz,
+  CASE WHEN $4='random' THEN rpo.id IS NOT NULL AND rpo.company_id=$1 AND rpo.site_id=$2 AND rpd.company_id=$1 AND rpd.site_id=$2
+       ELSE ps.id IS NOT NULL AND ps.site_id=$2 AND ps.schedule_type=$4 END AS source_valid,
+  COALESCE(ps.active,true) AS schedule_active,pp.active AS point_active,COALESCE(rpd.timezone,'Europe/Athens') AS source_timezone,
+  is_company_operational_at($1,$3::timestamp,$5) AS company_operational
+  FROM companies co JOIN sites si ON si.company_id=co.id AND si.id=$2
+  LEFT JOIN patrol_schedules ps ON ps.id=$6
+  LEFT JOIN random_patrol_occurrences rpo ON rpo.id=$7
+  LEFT JOIN random_patrol_days rpd ON rpd.id=rpo.random_patrol_day_id
+  LEFT JOIN patrol_points pp ON pp.id=CASE WHEN $4='random' THEN rpd.patrol_point_id ELSE ps.patrol_point_id END
+  WHERE co.id=$1`,[o.company_id,o.site_id,o.local_at,o.schedule_type,o.timezone,o.schedule_id,o.random_occurrence_id])).rows[0];
+ const eligible=!!(facts?.source_valid&&facts.company_operational&&facts.point_active&&(o.schedule_type!=='random'||(o.timezone===facts.company_tz&&facts.source_timezone===facts.company_tz)));
+ const owners=eligible?(await c.query(OWNERS_SQL,[o.company_id,o.site_id,o.local_at])).rows:[];
+ return {facts,eligible,owners};
+}
+async function observationEligibility(c,o){
+ const coordinate=(await c.query(`SELECT COALESCE(occ.local_at,$3::timestamptz AT TIME ZONE COALESCE(co.timezone,'Europe/Athens'))::text AS local_at,
+  COALESCE(occ.timezone,co.timezone,'Europe/Athens') AS timezone
+  FROM companies co LEFT JOIN guard_operational_occurrences occ ON occ.company_id=co.id AND occ.source_key=$2 WHERE co.id=$1`,[o.company_id,o.source_key,o.scheduled_at])).rows[0];
+ if(!coordinate)return false;
+ const {facts,eligible,owners}=await occurrenceEligibility(c,{...o,...coordinate});
+ return eligible&&facts.schedule_active&&owners.length===1&&Number(owners[0].session_id)===Number(o.session_id)&&Number(owners[0].guard_id)===Number(o.guard_id);
+}
+
 async function registerSchedule(c,id){
  const row=(await c.query(`SELECT ps.*,s.company_id,COALESCE(co.timezone,'Europe/Athens') AS tz,pp.active AS point_active,
  r.activated_at AT TIME ZONE COALESCE(co.timezone,'Europe/Athens') ::text AS floor_at,
@@ -127,28 +154,26 @@ async function assess(c,budget,work,apply){
  const rows=(await c.query(`SELECT *,local_at::text AS local_at,scheduled_at::text AS scheduled_at FROM guard_operational_occurrences WHERE next_assessment_at<=clock_timestamp() ORDER BY priority,next_assessment_at,id LIMIT 200`)).rows;
  for(const occurrence of rows){budget();await c.query('BEGIN');try{
   const o=(await c.query('SELECT *,local_at::text AS local_at,scheduled_at::text AS scheduled_at FROM guard_operational_occurrences WHERE company_id=$1 AND source_key=$2 FOR UPDATE',[occurrence.company_id,occurrence.source_key])).rows[0];
-  const facts=(await c.query(`SELECT COALESCE(co.timezone,'Europe/Athens') AS company_tz,COALESCE(ps.active,true) AS schedule_active,pp.active AS point_active,is_company_operational_at($1,$2::timestamp,$3) AS company_operational FROM companies co LEFT JOIN patrol_schedules ps ON ps.id=$4 LEFT JOIN patrol_points pp ON pp.id=$5 WHERE co.id=$1`,[o.company_id,o.local_at,o.timezone,o.schedule_id,o.point_id])).rows[0];
-  const eligible=facts&&facts.company_operational&&(o.schedule_type!=='random'||o.timezone===facts.company_tz);
-  const owners=eligible?(await c.query(OWNERS_SQL,[o.company_id,o.site_id,o.local_at])).rows:[];work.ownerCandidates+=owners.length;
+  const {facts,eligible,owners}=await occurrenceEligibility(c,o);work.ownerCandidates+=owners.length;
   const outcome=(await c.query(`SELECT (SELECT pc.corrected_value FROM patrol_corrections pc WHERE pc.company_id=$1 AND pc.site_id=$2 AND pc.occurrence_key=$3 AND pc.field_name='outcome' ORDER BY pc.corrected_at DESC,pc.id DESC LIMIT 1) AS correction,
    EXISTS(SELECT 1 FROM patrol_logs pl WHERE pl.site_id=$2 AND (($4::bigint IS NOT NULL AND pl.random_occurrence_id=$4) OR ($4::bigint IS NULL AND pl.schedule_id=$5 AND COALESCE(pl.schedule_type,'recurring')=$6 AND pl.scheduled_at=$7::timestamp))) AS completed`,[o.company_id,o.site_id,o.correction_key,o.random_occurrence_id,o.schedule_id,o.schedule_type,o.local_at])).rows[0];
   const recovered=!facts?.schedule_active||(outcome.correction?outcome.correction!=='MISSED':outcome.completed);
-  const limited=!!eligible&&facts.point_active&&owners.length>1&&!recovered;
+  const limited=!!eligible&&owners.length>1&&!recovered;
   if(limited!==o.coverage_limited){
    const delta=limited?1:-1;
    const total=(await c.query('INSERT INTO guard_operational_coverage_totals(company_id,ambiguous_patrols) VALUES($1,GREATEST($2::integer,0)) ON CONFLICT(company_id) DO UPDATE SET ambiguous_patrols=guard_operational_coverage_totals.ambiguous_patrols+$2::integer RETURNING ambiguous_patrols',[o.company_id,delta])).rows[0].ambiguous_patrols;
    await c.query('UPDATE guard_operational_runtime SET ambiguous_patrols=ambiguous_patrols+$1,ambiguous_by_company=jsonb_set(ambiguous_by_company,ARRAY[$2::text],to_jsonb($3::integer),true)',[delta,o.company_id,total]);
   }
   const prior=(await c.query('SELECT * FROM guard_operational_patrol_observations WHERE company_id=$1 AND source_key=$2',[o.company_id,o.source_key])).rows[0];
-  if(prior&&eligible&&(owners.length!==1||Number(prior.session_id)!==Number(owners[0].session_id))){
-   for(const reason of ['PATROL_OVERDUE','PATROL_MISSED'])await apply(c,prior,'patrol',prior.source_key,reason,'attention',reason==='PATROL_OVERDUE'?'Patrol overdue':'Patrol not completed',false,'ownership_reassessed');
+  if(prior&&(!eligible||owners.length!==1||Number(prior.session_id)!==Number(owners[0].session_id)||Number(prior.guard_id)!==Number(owners[0].guard_id))){
+   for(const reason of ['PATROL_OVERDUE','PATROL_MISSED'])await apply(c,prior,'patrol',prior.source_key,reason,'attention',reason==='PATROL_OVERDUE'?'Patrol overdue':'Patrol not completed',false,eligible?'ownership_reassessed':'occurrence_ineligible');
    await c.query('UPDATE guard_operational_patrol_observations SET next_evaluation_at=NULL WHERE company_id=$1 AND source_key=$2',[o.company_id,o.source_key]);
   }
-  if(eligible&&facts.point_active&&owners.length===1){const owner=owners[0];
+  if(eligible&&owners.length===1){const owner=owners[0];
    const missed=(await c.query(`SELECT LEAST($1::timestamp+INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes',$2::timestamp) AT TIME ZONE $3 AS at`,[o.local_at,owner.scheduled_shift_end,o.timezone])).rows[0].at;
    await c.query(`INSERT INTO guard_operational_patrol_observations(company_id,source_key,guard_id,site_id,session_id,schedule_id,schedule_type,random_occurrence_id,scheduled_at,missed_at,correction_key,evaluation_priority,next_evaluation_at)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,0,clock_timestamp()) ON CONFLICT(company_id,source_key) DO UPDATE SET guard_id=EXCLUDED.guard_id,session_id=EXCLUDED.session_id,missed_at=EXCLUDED.missed_at,evaluation_priority=0,next_evaluation_at=clock_timestamp()`,[o.company_id,o.source_key,owner.guard_id,o.site_id,owner.session_id,o.schedule_id,o.schedule_type,o.random_occurrence_id,o.scheduled_at,missed,o.correction_key]);
-  }else if(prior&&!eligible)await c.query('UPDATE guard_operational_patrol_observations SET evaluation_priority=0,next_evaluation_at=clock_timestamp() WHERE company_id=$1 AND source_key=$2',[o.company_id,o.source_key]);
+  }
   await c.query('UPDATE guard_operational_occurrences SET owner_count=$3,coverage_limited=$4,next_assessment_at=NULL,last_assessed_at=clock_timestamp(),priority=1 WHERE company_id=$1 AND source_key=$2',[o.company_id,o.source_key,owners.length,limited]);
   await c.query('COMMIT');work.assessed++;
  }catch(e){await c.query('ROLLBACK');throw e;}}
@@ -158,4 +183,4 @@ async function runDiscovery(c,budget,apply){
  await bootstrap(c,budget,work);await rescans(c,budget,work);await schedules(c,budget,work);await assess(c,budget,work,apply);return work;
 }
 const BACKLOG_SQL=`SELECT EXISTS(SELECT 1 FROM guard_operational_discovery_jobs WHERE next_due_at<=clock_timestamp()) OR EXISTS(SELECT 1 FROM guard_operational_occurrences WHERE next_assessment_at<=clock_timestamp()) OR EXISTS(SELECT 1 FROM guard_operational_discovery_rescans WHERE completed_at IS NULL) OR EXISTS(SELECT 1 FROM patrol_schedules WHERE id>(SELECT last_id FROM guard_operational_discovery_progress WHERE stream='schedules')) OR EXISTS(SELECT 1 FROM random_patrol_occurrences WHERE id>(SELECT last_id FROM guard_operational_discovery_progress WHERE stream='random')) AS pending`;
-module.exports={OCCURRENCES_SQL,COVERAGE_SQL,OWNERS_SQL,BACKLOG_SQL,BATCH_SIZE,handleDiscoveryEvent,runDiscovery};
+module.exports={OCCURRENCES_SQL,COVERAGE_SQL,OWNERS_SQL,BACKLOG_SQL,BATCH_SIZE,handleDiscoveryEvent,runDiscovery,observationEligibility};

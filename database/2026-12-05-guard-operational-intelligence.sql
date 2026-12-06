@@ -126,10 +126,14 @@ DECLARE h guard_operational_history; guard_label text; site_label text; observed
 BEGIN
  -- One entity lock serializes concurrent reasons/actions without a platform-wide lock.
  PERFORM pg_advisory_xact_lock(c,g);
+ -- Closing an existing patrol assessment remains possible after ownership/eligibility changes.
+ -- Creation and every non-patrol path retain the original source authorization gates.
+ IF active OR kind<>'patrol' THEN
  SELECT full_name INTO guard_label FROM guards WHERE id=g AND company_id=c AND access_mode='standard';
  SELECT name INTO site_label FROM sites WHERE id=s AND company_id=c;
  IF guard_label IS NULL OR site_label IS NULL THEN RETURN NULL; END IF;
  IF gs IS NOT NULL AND NOT EXISTS(SELECT 1 FROM guard_sessions WHERE id=gs AND guard_id=g AND site_id=s) THEN RETURN NULL; END IF;
+ END IF;
  SELECT * INTO h FROM guard_operational_history WHERE company_id=c AND guard_id=g AND source_type=kind AND source_key=source AND reason_code=reason AND ended_at IS NULL FOR UPDATE;
  IF active AND h.id IS NULL THEN
   INSERT INTO guard_operational_history(company_id,guard_id,site_id,session_id,guard_name,site_name,operational_state,severity,reason_code,description,source_type,source_key,incident_id,source_started_at,source_start_basis,source_start_captured_at,started_at,observed_at)

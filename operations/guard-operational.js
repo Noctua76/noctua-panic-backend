@@ -10,7 +10,7 @@ const RULES = Object.freeze([
   {code:'GPS_STALE',enabled:false,reason:'No verified prolonged GPS-loss SLA for background/locked-screen devices; location unavailable is not proof of failure'},
 ]);
 
-const {OCCURRENCES_SQL,COVERAGE_SQL,BACKLOG_SQL,BATCH_SIZE,handleDiscoveryEvent,runDiscovery}=require('./guard-operational-discovery');
+const {OCCURRENCES_SQL,COVERAGE_SQL,BACKLOG_SQL,BATCH_SIZE,handleDiscoveryEvent,runDiscovery,observationEligibility}=require('./guard-operational-discovery');
 
 async function connectBounded(pool) {
   let expired=false, timer;
@@ -65,9 +65,11 @@ function createGuardOperationalService({pool,logger=console}) {
         }else if(event.source_type==='patrol'){
          const found=await c.query(`UPDATE guard_operational_patrol_observations SET evaluation_priority=0,next_evaluation_at=clock_timestamp() WHERE company_id=$1 AND site_id=$2 AND ((random_occurrence_id IS NOT NULL AND random_occurrence_id=$3) OR (random_occurrence_id IS NULL AND schedule_id=$4 AND schedule_type=$5 AND scheduled_at=$6::timestamp AT TIME ZONE $7)) RETURNING source_key`,[row.company_id,p.site_id,p.random_occurrence_id,p.schedule_id,p.schedule_type||'recurring',p.scheduled_at,row.tz]);
          if(!found.rowCount&&p.completion_status==='completed_late'){
-          const owner={...p,company_id:row.company_id};
+          const owner={...p,company_id:row.company_id,source_key:'log:'+p.id,scheduled_at:await sourceDate(p.scheduled_at)};
+          if(await observationEligibility(c,owner)){
           await apply(c,owner,'patrol','log:'+p.id,'PATROL_COMPLETED_LATE','attention','Late patrol completion confirmed',true,'late_completion_observed',await sourceDate(p.scheduled_at),null,{capturedAt:event.captured_at});
           await apply(c,owner,'patrol','log:'+p.id,'PATROL_COMPLETED_LATE','attention','Late patrol completion confirmed',false,'late_completion_observed',null,null,{capturedAt:event.captured_at,endAt:await sourceDate(p.patrol_time),endBasis:'patrol_completion'});
+          }
          }
         }
        }
@@ -94,10 +96,11 @@ function createGuardOperationalService({pool,logger=console}) {
     LEFT JOIN LATERAL (SELECT pl.id,pl.patrol_time FROM patrol_logs pl WHERE pl.site_id=o.site_id AND ((o.random_occurrence_id IS NOT NULL AND pl.random_occurrence_id=o.random_occurrence_id) OR (o.random_occurrence_id IS NULL AND pl.schedule_id=o.schedule_id AND COALESCE(pl.schedule_type,'recurring')=o.schedule_type AND pl.scheduled_at=o.scheduled_at AT TIME ZONE COALESCE(co.timezone,'Europe/Athens'))) ORDER BY pl.patrol_time,pl.id LIMIT 1) completed ON true
     LEFT JOIN LATERAL (SELECT MIN(e.captured_at)::text AS captured_at FROM guard_operational_source_events e WHERE e.source_type='patrol' AND e.payload->>'id'=completed.id::text) receipt ON true ORDER BY o.evaluation_priority,o.next_evaluation_at,o.company_id,o.source_key`);
    for(const o of observations.rows){budget();await c.query('BEGIN');try{
-    const recovered=!o.schedule_active||(o.correction?['COMPLETED','COMPLETED_LATE'].includes(o.correction):!!o.completed_at);
+    const valid=await observationEligibility(c,o);
+    const recovered=!valid||!o.schedule_active||(o.correction?['COMPLETED','COMPLETED_LATE'].includes(o.correction):!!o.completed_at);
     const missed=o.correction==='MISSED'||o.missed;
-    const closeReason=!o.schedule_active?'schedule_disabled':o.correction?'patrol_outcome_corrected':'patrol_completed';
-    const endAt=recovered&&!o.correction&&o.schedule_active?o.completed_at:null;const capturedAt=endAt?o.completed_captured_at:null;
+    const closeReason=!o.schedule_active?'schedule_disabled':!valid?'occurrence_ineligible_or_ownership_reassessed':o.correction?'patrol_outcome_corrected':'patrol_completed';
+    const endAt=valid&&recovered&&!o.correction&&o.schedule_active?o.completed_at:null;const capturedAt=endAt?o.completed_captured_at:null;
     await apply(c,o,'patrol',o.source_key,'PATROL_OVERDUE','attention','Patrol overdue',!recovered&&!missed,recovered?closeReason:'missed_boundary_reached',o.scheduled_at,null,{capturedAt,endAt:recovered?endAt:o.missed_at,endBasis:recovered?(endAt?'patrol_completion':null):'missed_boundary'});
     await apply(c,o,'patrol',o.source_key,'PATROL_MISSED','attention','Patrol not completed',!recovered&&missed,closeReason,o.missed_at,null,{capturedAt,endAt,endBasis:endAt?'patrol_completion':null});
     await c.query('UPDATE guard_operational_patrol_observations SET evaluation_priority=1,last_evaluated_at=clock_timestamp(),terminal_at=CASE WHEN $3 THEN clock_timestamp() ELSE NULL END,next_evaluation_at=$4 WHERE company_id=$1 AND source_key=$2',[o.company_id,o.source_key,recovered,!recovered&&!missed?o.missed_at:null]);

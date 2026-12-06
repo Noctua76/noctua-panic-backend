@@ -3,7 +3,7 @@ const {Pool}=require('pg'),express=require('express');
 const {createGuardOperationalService,RULES,connectBounded,readOnly}=require('../operations/guard-operational');
 const {registerGuardOperationalRoutes}=require('../operations/guard-operational-routes');
 const url=process.env.TEST_DATABASE_URL;
-test('real PostgreSQL guard intelligence: durable concurrent sources, severity, patrols, permissions, history and restart',{skip:!url&&'TEST_DATABASE_URL required',timeout:240000},async t=>{
+test('real PostgreSQL guard intelligence: durable concurrent sources, severity, patrols, permissions, history and restart',{skip:!url&&'TEST_DATABASE_URL required',timeout:360000},async t=>{
  assert.ok(['localhost','127.0.0.1','::1'].includes(new URL(url).hostname),'isolated database only');
  const admin=new Pool({connectionString:url}),schema='guard_ops_'+process.pid+'_'+Date.now();await admin.query(`CREATE SCHEMA ${schema}`);
  const pool=new Pool({connectionString:url,options:`-c search_path=${schema}`,max:8});let server;
@@ -16,10 +16,12 @@ test('real PostgreSQL guard intelligence: durable concurrent sources, severity, 
    CREATE TABLE random_patrol_days(id bigint PRIMARY KEY,company_id integer,site_id integer,patrol_point_id integer,timezone text);CREATE TABLE random_patrol_occurrences(id bigint PRIMARY KEY,company_id integer,site_id integer,random_patrol_day_id bigint,scheduled_at timestamp);
    CREATE TABLE patrol_logs(id bigserial PRIMARY KEY,site_id integer,guard_id integer,session_id integer,schedule_id bigint,schedule_type text,scheduled_at timestamp,random_occurrence_id bigint,completion_status text,patrol_time timestamptz DEFAULT NOW());
    CREATE TABLE patrol_corrections(id bigserial PRIMARY KEY,company_id integer DEFAULT 1,site_id integer DEFAULT 1,occurrence_key text,field_name text,corrected_value text,corrected_at timestamptz DEFAULT NOW());
-   CREATE TABLE company_inactive_intervals(id bigserial PRIMARY KEY,company_id integer,started_at timestamptz,ended_at timestamptz);CREATE FUNCTION is_company_operational_at(integer,timestamp,text) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+   CREATE TABLE company_inactive_intervals(id bigserial PRIMARY KEY,company_id integer,started_at timestamptz,ended_at timestamptz);
    INSERT INTO companies VALUES(1,'Europe/Athens'),(2,'America/New_York');INSERT INTO sites VALUES(1,1,'North'),(2,1,'West'),(3,2,'Tenant Two');INSERT INTO guards VALUES(1,1,'Guard Alpha','standard'),(2,1,'Guard Beta','standard'),(3,2,'Other Tenant','standard');INSERT INTO users VALUES(1),(2);
    INSERT INTO guard_sessions(id,guard_id,site_id,scheduled_shift_start,scheduled_shift_end) VALUES(10,1,1,(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '3 hours',(NOW() AT TIME ZONE 'Europe/Athens')+INTERVAL '3 hours'),(20,2,2,NULL,NULL),(30,3,3,NULL,NULL);
    INSERT INTO incidents(company_id,site_id,guard_ref,status,trigger_time) VALUES(1,1,1,'active',NOW()-INTERVAL '2 days');`);
+  // Execute the production calendar function, not an always-true fixture.
+  await pool.query(fs.readFileSync(path.join(__dirname,'../database/2026-09-27-company-inactive-intervals.sql'),'utf8').split('CREATE OR REPLACE FUNCTION is_company_operational_at(')[1].replace(/^/, 'CREATE OR REPLACE FUNCTION is_company_operational_at('));
   await pool.query(fs.readFileSync(path.join(__dirname,'../database/2026-12-05-guard-operational-intelligence.sql'),'utf8'));
   await t.test('activation never invents pre-activation intervals; nullable legacy session uses explicit guard_ref',async()=>{
    assert.equal((await pool.query('SELECT COUNT(*) FROM guard_operational_history')).rows[0].count,'0');await svc.reconcile();
@@ -148,8 +150,50 @@ test('real PostgreSQL guard intelligence: durable concurrent sources, severity, 
    h=(await request('/guards/operational/history?guard_id=2&limit=50')).data.items.find(h=>String(h.incident_id)===String(delayed.id));assert.equal(h.source_duration_seconds,null);assert.ok(new Date(h.observed_at)-new Date(h.source_start_captured_at)>3590000);assert.ok(h.assessment_duration_seconds<2);
    await pool.query("UPDATE incidents SET status='resolved',resolved_time=clock_timestamp() WHERE id=$1",[delayed.id]);await svc.reconcile();
   });
+  await t.test('functional calendar eligibility, ownership reassessment and late receipts never falsely attribute Attention',async()=>{
+   await pool.query(`INSERT INTO sites VALUES(900,1,'Eligibility fixture');INSERT INTO guards VALUES(900,1,'Eligible owner','standard'),(901,1,'Replacement owner','standard');INSERT INTO patrol_points VALUES(900,true);
+    INSERT INTO guard_sessions(id,guard_id,site_id,scheduled_shift_start,scheduled_shift_end) VALUES(900,900,900,(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '4 hours',(NOW() AT TIME ZONE 'Europe/Athens')+INTERVAL '4 hours');
+    INSERT INTO patrol_schedules(id,site_id,patrol_point_id,schedule_type,scheduled_date,scheduled_time) SELECT 9000000,900,900,'manual',((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '10 minutes')::date,((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '10 minutes')::time`);
+   const settle=async()=>{for(let i=0;i<5;i++)assert.ok(await svc.reconcile());};
+   const active=async()=>Number((await pool.query("SELECT COUNT(*) FROM guard_operational_history WHERE site_id=900 AND severity='attention' AND ended_at IS NULL")).rows[0].count);
+   const correct=async()=>pool.query("INSERT INTO patrol_corrections(company_id,site_id,occurrence_key,field_name,corrected_value) VALUES(1,900,'manual-missed-9000000','outcome','MISSED')");
+   await settle();assert.equal(await active(),1);
+   const original=(await pool.query("SELECT * FROM guard_operational_history WHERE site_id=900 AND ended_at IS NULL")).rows[0];
+   // Model a materialized occurrence waiting behind the bounded discovery queue.
+   // Receipts still wake final observation evaluation; discovery classification
+   // is deliberately deferred, proving the independent last-write safety gate.
+   const deferredPool={connect:async()=>{const c=await pool.connect();return {query:(sql,args)=>sql.startsWith('UPDATE guard_operational_occurrences SET priority=0,next_assessment_at=GREATEST')?c.query('SELECT 1'):c.query(sql,args),release:()=>c.release()};}};
+   const deferred=createGuardOperationalService({pool:deferredPool,logger:{error:()=>{}}});
+   const interval=(await pool.query("INSERT INTO company_inactive_intervals(company_id,started_at,ended_at) VALUES(1,NOW()-INTERVAL '20 minutes',NOW()-INTERVAL '5 minutes') RETURNING id")).rows[0].id;
+   await correct();assert.ok(await deferred.reconcile());assert.equal(await active(),0,'final evaluation blocks calendar-ineligible observation before rediscovery');await settle();
+   const ended=(await pool.query('SELECT * FROM guard_operational_history WHERE id=$1',[original.id])).rows[0];assert.ok(ended.ended_at);assert.equal(ended.source_ended_at,null);assert.equal(ended.source_started_at.getTime(),original.source_started_at.getTime());
+   await correct();await settle();assert.equal(await active(),0,'late MISSED cannot override inactive calendar');
+   await pool.query("UPDATE company_inactive_intervals SET ended_at=started_at WHERE id=$1",[interval]);await settle();assert.equal(await active(),1,'eligibility restored');
+   await pool.query("UPDATE guard_sessions SET scheduled_shift_end=scheduled_shift_start WHERE id=900");await correct();await settle();assert.equal(await active(),0,'zero valid owners');
+   await pool.query("INSERT INTO guard_sessions(id,guard_id,site_id,scheduled_shift_start,scheduled_shift_end) VALUES(901,901,900,(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '4 hours',(NOW() AT TIME ZONE 'Europe/Athens')+INTERVAL '4 hours')");await settle();assert.equal(await active(),1);assert.equal((await pool.query("SELECT guard_id FROM guard_operational_history WHERE site_id=900 AND ended_at IS NULL")).rows[0].guard_id,901);
+   await pool.query("UPDATE guard_sessions SET scheduled_shift_end=(NOW() AT TIME ZONE 'Europe/Athens')+INTERVAL '4 hours' WHERE id=900");await correct();await settle();assert.equal(await active(),0,'ambiguous owners never get Attention');
+   await pool.query("INSERT INTO patrol_logs(site_id,guard_id,session_id,schedule_id,schedule_type,scheduled_at,completion_status) SELECT 900,900,900,id,'manual',scheduled_date+scheduled_time,'completed_late' FROM patrol_schedules WHERE id=9000000");await correct();await settle();assert.equal(await active(),0,'completion followed by correction cannot reactivate ambiguity');
+   await pool.query("INSERT INTO patrol_schedules(id,site_id,patrol_point_id,schedule_type,scheduled_date,scheduled_time) SELECT 9000001,900,900,'manual',((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '2 minutes')::date,((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '2 minutes')::time");
+   const fallback=(await pool.query("INSERT INTO patrol_logs(site_id,guard_id,session_id,schedule_id,schedule_type,scheduled_at,completion_status) SELECT 900,900,900,id,'manual',scheduled_date+scheduled_time,'completed_late' FROM patrol_schedules WHERE id=9000001 RETURNING id")).rows[0].id;
+   await settle();assert.equal((await pool.query("SELECT COUNT(*) FROM guard_operational_history WHERE source_key=$1",['log:'+fallback])).rows[0].count,'0','unmaterialized late log cannot bypass ambiguous ownership');
+   await pool.query("UPDATE patrol_schedules SET active=false WHERE id=9000001");
+   await pool.query("UPDATE guard_sessions SET scheduled_shift_end=scheduled_shift_start WHERE id=900");await settle();assert.equal(await active(),1);
+   await pool.query("UPDATE guards SET access_mode='read_only' WHERE id=901");await correct();await settle();assert.equal(await active(),0,'guard loses eligible access mode');
+   await pool.query("UPDATE guards SET access_mode='standard' WHERE id=901");await settle();assert.equal(await active(),1);
+   await pool.query('UPDATE guard_sessions SET guard_id=900 WHERE id=901');await correct();await settle();assert.equal(await active(),1);assert.equal((await pool.query("SELECT guard_id FROM guard_operational_history WHERE site_id=900 AND ended_at IS NULL")).rows[0].guard_id,900,'same-session ownership reassignment closes prior guard assessment');
+   await pool.query('UPDATE patrol_points SET active=false WHERE id=900');await correct();await settle();assert.equal(await active(),0,'disabled point cannot be reactivated by receipt');
+   await pool.query('UPDATE patrol_points SET active=true WHERE id=900');await settle();assert.equal(await active(),1);
+   await pool.query("UPDATE patrol_schedules SET active=false WHERE id=9000000");await correct();await settle();assert.equal(await active(),0);
+   assert.deepEqual((await pool.query('SELECT source_started_at,observed_at,started_at FROM guard_operational_history WHERE id=$1',[original.id])).rows[0],{source_started_at:original.source_started_at,observed_at:original.observed_at,started_at:original.started_at});
+   console.log('OPERATIONAL_ELIGIBILITY_EVIDENCE',JSON.stringify({productionCalendarFunction:true,ineligibleClosesAssessment:true,sourceEndUnknown:true,lateCorrectionBlocked:true,zeroOwnersBlocked:true,reassignmentConfirmed:true,ambiguityBlocked:true,completionReceiptBlocked:true,pointDisabledBlocked:true,historyPreserved:true}));
+  });
   await t.test('10,000 completed observations drain in bounded progressing batches; new Panic precedes the backlog; later corrections wake terminal records',async()=>{
    await pool.query("CREATE INDEX fixture_completed_lookup ON patrol_logs(site_id,schedule_id,schedule_type,scheduled_at);CREATE INDEX fixture_correction_lookup ON patrol_corrections(company_id,site_id,occurrence_key,corrected_at DESC,id DESC)");
+   await pool.query(`INSERT INTO patrol_schedules(id,site_id,patrol_point_id,schedule_type,scheduled_date,scheduled_time)
+    SELECT 1000000+n,2,1,'manual',((NOW()-INTERVAL '2 days'+n*INTERVAL '1 second') AT TIME ZONE 'Europe/Athens')::date,((NOW()-INTERVAL '2 days'+n*INTERVAL '1 second') AT TIME ZONE 'Europe/Athens')::time FROM generate_series(1,10000) n;
+    UPDATE guard_sessions SET scheduled_shift_start=(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '3 days',scheduled_shift_end=(NOW() AT TIME ZONE 'Europe/Athens')+INTERVAL '1 day' WHERE id=20;
+    UPDATE guard_operational_discovery_progress SET last_id=1010000 WHERE stream='schedules';
+    UPDATE guard_operational_source_events SET processed_at=clock_timestamp() WHERE processed_at IS NULL AND source_type='schedule' AND (payload->>'id')::bigint>=1000000;`);
    await pool.query(`INSERT INTO guard_operational_patrol_observations(company_id,source_key,guard_id,site_id,session_id,schedule_id,schedule_type,scheduled_at,missed_at,correction_key)
     SELECT 1,'scale:'||n,2,2,20,1000000+n,'manual',NOW()-INTERVAL '2 days'+n*INTERVAL '1 second',NOW()-INTERVAL '1 day','manual-missed-'||(1000000+n) FROM generate_series(1,10000) n;
     INSERT INTO patrol_logs(site_id,guard_id,session_id,schedule_id,schedule_type,scheduled_at,completion_status,patrol_time)

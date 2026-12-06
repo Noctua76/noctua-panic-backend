@@ -110,3 +110,34 @@ The new real PostgreSQL scenario creates10,000 hourly occurrences through an act
 `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` evidence includes a historical200-slot page, an exhausted/future cursor, the indexed owner lookup, the due queue, the source catalog keyset and the tenant coverage lookup after historical growth. The test verifies the native ownership range index, bounded series output and zero repeated discovery/ownership classification in unchanged warm cycles. Exact measured work, timings, candidate tree hashes and final CI are in the new acceptance evidence. The earlier preconstructed-observation benchmark is retained as a separate regression, not used as proof of upstream discovery scalability.
 
 No production migration is executed. New progress/materialization/summary tables and indexes are additions to the same unreleased candidate migration. Production catalog, index-build/locking and backup readiness remain release prerequisites after independent acceptance. Restore rehearsal covers the new cursor/job/occurrence/coverage/rescan tables in addition to the prior ledger and receipt tables. No Dashboard redesign, provider dispatch, new infrastructure or heartbeat/GPS failure rule is introduced.
+
+### Final eligibility safety gate (2026-12-06)
+
+Discovery and final due-observation evaluation share authoritative eligibility and
+bounded (at most two qualifying scheduled-session candidates) ownership checks.
+Company calendar eligibility uses the production `is_company_operational_at`
+function; inactive points, absent/mismatched sources and Random timezone mismatch
+cannot attribute Attention. Final evaluation requires exactly one current owner,
+matching both the observation guard and session. A correction/completion receipt
+only wakes evaluation; it cannot authorize an attribution. This remains true while
+an occurrence waits behind a bounded discovery/rescan backlog. The late-completion
+receipt fallback uses the same gate.
+
+When eligibility or ownership is lost, only the existing patrol assessment closes.
+Its immutable source/start/observation metadata remains intact, and no source-end
+timestamp is inferred. A subsequently confirmed valid attribution creates a new
+assessment. The unreleased ledger function permits closing an existing patrol
+assessment even after guard/session eligibility changes; creation and non-patrol
+paths retain their original validation gates. No production migration is executed.
+
+The PostgreSQL regression now executes the exact production calendar SQL function
+instead of an always-true stub, and verifies inactive/restored calendars, zero and
+ambiguous owners, reassignment, guard eligibility, inactive points, late corrections
+and completion receipts, including deferred discovery classification. Existing
+10,000-observation and complete-source discovery benchmarks remain bounded and
+retain Panic priority. Dashboard source and Heartbeat/GPS disabled rules are unchanged.
+The original per-stage work caps and 50-second monitor budget remain intact.
+Revalidation adds at most 200 final-observation checks per pass and at most one
+check per late-completion receipt within the existing 200 ordinary-receipt cap;
+each check uses indexed source lookups and at most two qualifying owner rows.
+Discovery `ownerCandidates` counts discovery only, not these final safety checks.
