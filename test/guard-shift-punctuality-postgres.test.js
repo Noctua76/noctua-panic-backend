@@ -44,5 +44,16 @@ test('production-schema shift snapshot, punctuality, historical integrity and is
  await t.test('ownership reassignment hides current attribution and preserves historical snapshot',async()=>{
  await pool.query('UPDATE guards SET site_id=2 WHERE id=1');assert.equal((await svc.current(1)).guards.length,0);assert.equal((await svc.current(2)).guards.length,0);assert.equal((await read(1)).scheduled_start,'2027-01-15T17:00:00.000Z');
  });
+ await t.test('site ownership protection and transfer receipt prevent reuse in a later assessment',async()=>{
+ await assert.rejects(pool.query('UPDATE sites SET company_id=2 WHERE id=1'),/identity|company/i);
+ // Synthetic immutable receipt exercises defensive provenance rejection even
+ // though the existing production identity constraint prohibits this transfer.
+ await pool.query(`INSERT INTO guard_operational_source_events(source_type,payload) VALUES('site','{"id":1,"company_id":2}')`);
+ assert.equal((await read(1)).scheduled_start,'2027-01-15T17:00:00.000Z');
+ const reassessed=await pool.query(`SELECT ${SESSION_SNAPSHOT_FIELDS} FROM (
+ SELECT guard_id,site_id,session_id,source_type,source_started_at,clock_timestamp() AS started_at
+ FROM guard_operational_history WHERE company_id=1 AND session_id=1 LIMIT 1) h ${SESSION_SNAPSHOT_JOIN}`);
+ assert.equal(reassessed.rows[0].shift_snapshot,null);
+ });
  }finally{await pool.end();await admin.query('DROP DATABASE '+db);await admin.end();}
 });
