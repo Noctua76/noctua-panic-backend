@@ -177,6 +177,14 @@ test('real PostgreSQL guard intelligence: durable concurrent sources, severity, 
    await pool.query("UPDATE guard_sessions SET scheduled_shift_end=(NOW() AT TIME ZONE 'Europe/Athens')+INTERVAL '1 hour' WHERE id=11;INSERT INTO patrol_schedules(site_id,patrol_point_id,schedule_type,scheduled_date,scheduled_time) SELECT 1,1,'manual',((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '2 minutes')::date,((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '2 minutes')::time");await svc.reconcile();
    const first=await svc.current(1),second=await svc.current(2);assert.equal(first.coverage.status,'limited');assert.ok(first.coverage.ambiguous_patrols>0);assert.equal(second.coverage.ambiguous_patrols,0);assert.equal(second.coverage.status,'no_known_ambiguity');assert.ok(!first.guards.some(g=>g.causes.some(c=>c.reason_code==='AMBIGUOUS_OWNER')));
   });
+  await t.test('source reconciliation retains capture boundaries even when the close receipt is behind its bounded batch',async()=>{
+   const h=(await pool.query('SELECT id FROM guard_operational_history WHERE incident_id=$1 AND ended_at IS NULL',[incidentId])).rows[0];assert.ok(h);
+   await pool.query("INSERT INTO guard_operational_source_events(source_type,payload) SELECT 'incident',jsonb_build_object('id',9000000+n,'company_id',1,'site_id',2,'guard_ref',NULL,'status','resolved') FROM generate_series(1,250) n");
+   await pool.query("UPDATE incidents SET status='resolved',resolved_time=clock_timestamp() WHERE id=$1",[incidentId]);await svc.reconcile();
+   const result=(await pool.query("SELECT ended_at IS NOT NULL AS closed,source_end_captured_at=(SELECT MIN(e.captured_at) FROM guard_operational_source_events e WHERE e.source_type='incident' AND e.payload->>'id'=$1::text AND e.payload->>'status'='resolved') AS captured FROM guard_operational_history WHERE id=$2",[incidentId,h.id])).rows[0];assert.equal(result.closed,true);assert.equal(result.captured,true);
+   assert.ok(Number((await pool.query('SELECT COUNT(*) FROM guard_operational_source_events WHERE processed_at IS NULL')).rows[0].count)>0);await svc.reconcile();
+   assert.equal((await pool.query('SELECT COUNT(*) FROM guard_operational_history WHERE incident_id=$1',[incidentId])).rows[0].count,'1');
+  });
   await t.test('pool saturation and slow statements fail boundedly and release connections',async()=>{
    const single=new Pool({connectionString:url,options:`-c search_path=${schema}`,max:1});const held=await single.connect();
    try{const before=Date.now();await assert.rejects(connectBounded(single),/OPS_POOL_DEADLINE/);assert.ok(Date.now()-before<6500);}
