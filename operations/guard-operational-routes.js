@@ -38,6 +38,9 @@ function registerGuardOperationalRoutes({app,pool,requireAuth,service}){
   if(after){params.push(...after);where.push(`(h.started_at,h.id)<($${params.length-1}::timestamptz,$${params.length}::bigint)`);}
   params.push(limit+1);
   const result=await readOnly(pool,async c=>c.query(`SELECT h.*,to_char(h.started_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS page_started_at,GREATEST(0,FLOOR(EXTRACT(EPOCH FROM(COALESCE(h.ended_at,clock_timestamp())-h.started_at))))::double precision AS duration_seconds,
+   GREATEST(0,FLOOR(EXTRACT(EPOCH FROM(COALESCE(h.ended_at,clock_timestamp())-h.started_at))))::double precision AS assessment_duration_seconds,
+   CASE WHEN h.source_ended_at>=h.source_started_at THEN EXTRACT(EPOCH FROM(h.source_ended_at-h.source_started_at))::double precision END AS source_duration_seconds,
+   CASE WHEN h.source_end_captured_at>=h.source_start_captured_at THEN EXTRACT(EPOCH FROM(h.source_end_captured_at-h.source_start_captured_at))::double precision END AS captured_transition_duration_seconds,
    COALESCE((SELECT jsonb_agg(a ORDER BY a.id DESC) FROM (SELECT id,action,at,actor_name,note,state FROM guard_operational_actions WHERE company_id=h.company_id AND history_id=h.id ORDER BY id DESC LIMIT 20) a),'[]') AS actions, (SELECT COUNT(*)>20 FROM guard_operational_actions WHERE company_id=h.company_id AND history_id=h.id) AS actions_more
    FROM guard_operational_history h WHERE ${where.join(' AND ')} ORDER BY h.started_at DESC,h.id DESC LIMIT $${params.length}`,params));
   const more=result.rows.length>limit,rows=result.rows.slice(0,limit),last=rows.at(-1);

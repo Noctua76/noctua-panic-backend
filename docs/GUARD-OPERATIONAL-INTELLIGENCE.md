@@ -26,7 +26,7 @@ A Backend-owned monitor starts at application startup and every 60 seconds. A da
 
 The ledger is per cause. The aggregate severity at any point is reconstructible from these cause intervals; action records also persist the No Duty transition when a session completes. Starts/ends describe actual observation, not an invented pre-activation timeline. Source timestamps are stored separately. Existing open incidents/sessions may be observed at activation; pre-activation patrol slots are not backfilled. There is up to one monitor interval of normal observation delay. UTC instants are stored; Dashboard formats browser-local time and names its timezone.
 
-Pool acquisition is bounded at 5 seconds, statements at 5 seconds, mutation locks at 2 seconds and monitor work has a 50-second cooperative budget (an already running statement can consume its remaining 5 seconds). Pending receipt batches are limited to 1000 per pass. Backlog, failures and a missed pair of monitor cycles result in unverified/stale assessment, never a healthy assertion. Technical freshness threshold 125 seconds = two monitor cycles plus one query deadline; it is not a guard connectivity rule.
+Pool acquisition is bounded at 5 seconds, statements at 5 seconds, mutation locks at 2 seconds and monitor work has a 50-second cooperative budget (an already running statement can consume its remaining 5 seconds). Incident and ordinary receipt batches are each limited to200 per pass. Backlog, failures and a missed pair of monitor cycles result in unverified/stale assessment, never a healthy assertion. Technical freshness threshold 125 seconds = two monitor cycles plus one query deadline; it is not a guard connectivity rule.
 
 ## Contracts and permissions
 
@@ -56,3 +56,27 @@ Rollback: restore the prior Dashboard artifact first, then prior Backend image i
 ## Verification boundaries
 
 Real isolated PostgreSQL tests cover source transitions, independent reasons, explicit ownership, concurrency, immutable audit, authenticated-context route authorization/tenant filters, restart in a separate Node process, GET nonmutation, manual/recurring/Random occurrences, corrections, pagination precision and synthetic dump/restore. They do not prove production backup quality, physical-device behavior or a connectivity/GPS SLA. Chromium uses synthetic intercepted API responses and cannot be described as a live production shift test. Full regression/CI identities, results and images are supplied in the acceptance evidence.
+
+## Targeted independent-review corrections — 6 December 2026
+
+### Temporal contract
+
+`source_started_at` and `source_ended_at` describe authoritative source facts, with separate `source_start_basis` / `source_end_basis`. Incident trigger/resolution, session login/logout and patrol completion timestamps remain distinct from receipt `captured_at`. A resolution timestamp absent from the source stays unknown; a receipt boundary is never relabeled an actual incident resolution timestamp.
+
+`source_start_captured_at` / `source_end_captured_at` preserve the transactional receipt boundaries where available. `observed_at` / `started_at` and `ended_at` describe Backend observation/assessment. `assessment_duration_seconds` measures this assessment interval. Legacy `duration_seconds` remains a compatibility alias for assessment duration only. `source_duration_seconds` is returned only for a documented nonnegative source start/end interval. `captured_transition_duration_seconds` is separate and is not claimed to be an authoritative source duration. Neither assessment nor source duration establishes when a Dashboard card was actually visible.
+
+A short incident processed after downtime retains its source interval and capture boundaries while its assessment interval can be milliseconds. Existing open sources observed at activation still do not create earlier assessment history. Unknown source ends/durations remain visibly Unknown. Source timestamp precision is preserved through SQL text parameters; pagination retains the accepted microsecond-safe cursor.
+
+### Bounded work and durable reassessment
+
+A patrol observation now has `next_evaluation_at`, `last_evaluated_at`, `terminal_at` and an evaluation priority. Completed observations without a history row become terminal just like completed observations with one. Unchanged missed causes also need no periodic work; overdue causes are due at the existing missed boundary. The indexed due queue selects at most200 observations, rather than repeatedly selecting all observations lacking a ledger row. Each evaluation and its durable next-due/terminal marker commit atomically.
+
+Minimal correction and schedule-change receipts reuse the existing transactional outbox. Completion/correction/schedule receipts wake only related, company/site-scoped observations, including terminal observations. Woken changes are evaluated before older routine backlog. The latest authorized outcome correction takes precedence over an earlier raw completion; MISSED can therefore reopen a corrected interpretation and a later COMPLETED can close it, without deleting prior history. No source receipt can be rewritten or deleted; only its first processed marker can change.
+
+New explicitly linked open Panic sources are handled before patrol discovery/history and before ordinary source backlog. Missing active-source/session anti-joins and closing-source queries each have a200-row bound and progress as rows are recorded/closed. Incident receipts and ordinary receipts use separate200-row batches. Discovery inserts at most200 new unique observations, never advances past unrecorded old slots, and does not revisit known observation outcomes. Source scans and tenant aggregate coverage remain SQL operations with5-second statement deadlines. The50-second monitor budget remains; a backlog is explicitly stale, never a successful assertion of normal operation. Bounded progress is not a promise that an arbitrary historical backlog completes in one60-second interval.
+
+The real PostgreSQL scalability scenario seeds10,000 completed observations without history rows, evaluates them in progressing batches of at most200, verifies zero reevaluations on unchanged subsequent cycles/restart, observes a new Panic in the first cycle, checks a fresh correction while over9,000 older observations remain, and checks later corrections and cross-tenant noninterference. These are isolated synthetic receipts/rows, not production incidents.
+
+### Coverage transparency
+
+`coverage` is an additive tenant-scoped summary with `ambiguous_patrols`, `checked_at` and `limited` / `no_known_ambiguity`. Ambiguity is counted by distinct occurrence, not by duplicate owner rows. Dashboard displays a compact amber aggregate notice explicitly stating that no guard is assigned responsibility. Stale/unavailable coverage remains labeled; a tenant/session/permission change clears the previous tenant's summary. `no_known_ambiguity` is not a promise that disabled heartbeat/GPS rules or every source have complete coverage. Those rules remain disabled.
