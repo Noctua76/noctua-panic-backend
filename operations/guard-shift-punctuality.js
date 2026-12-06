@@ -12,6 +12,7 @@ const SESSION_SNAPSHOT_FIELDS = `CASE WHEN h.source_type='session'
  AND shift_receipt.payload ? '_previous_window' AND shift_receipt.payload->'_previous_window'='null'::jsonb
  AND shift_receipt.payload->>'guard_id'=h.guard_id::text AND shift_receipt.payload->>'site_id'=h.site_id::text
  THEN jsonb_build_object('receipt_id',shift_receipt.id,'captured_at',shift_receipt.captured_at,
+ 'deviation_seconds',EXTRACT(EPOCH FROM(h.source_started_at-guard_ops_time_decode(shift_receipt.payload->>'scheduled_shift_start','Europe/Athens',true))),
  'scheduled_start',guard_ops_time_decode(shift_receipt.payload->>'scheduled_shift_start','Europe/Athens',true),
  'scheduled_end',guard_ops_time_decode(shift_receipt.payload->>'scheduled_shift_end','Europe/Athens',true)) END AS shift_snapshot`;
 function shiftPunctuality(row) {
@@ -20,7 +21,7 @@ function shiftPunctuality(row) {
  const actual=instant(row.source_started_at), end=instant(row.source_ended_at);
  const start=instant(snapshot?.scheduled_start), scheduledEnd=instant(snapshot?.scheduled_end);
  const reliable=!!start && !!scheduledEnd && scheduledEnd>start;
- const delta=reliable&&actual ? Math.round((Date.parse(actual)-Date.parse(start))/1000) : null;
+ const delta=reliable&&actual ? (Number.isFinite(snapshot.deviation_seconds)?snapshot.deviation_seconds:(Date.parse(actual)-Date.parse(start))/1000) : null;
  return {session_id:row.session_id,site_id:row.site_id, schedule_status:reliable?'recorded_session_schedule':'unknown',
  scheduled_start:reliable?start:null,scheduled_end:reliable?scheduledEnd:null,
  actual_start:actual,actual_end:end,assessment_ended:!!row.ended_at,

@@ -29,7 +29,7 @@ test('production-schema shift snapshot, punctuality, historical integrity and is
  await pool.query("UPDATE guard_sessions SET scheduled_shift_start='2027-01-15 20:00' WHERE id=1");await pool.query(`UPDATE sites SET shift_rules='{"shifts":[{"start":"21:00","end":"07:00"}]}' WHERE id=1`);assert.equal((await read(1)).scheduled_start,'2027-01-15T17:00:00.000Z');
  });
  await t.test('early, on time and existing tolerance boundary',async()=>{
- for(const [id,actual,expected,delta] of [[2,'18:55','early',-300],[3,'19:00','on_time',0],[4,'19:15','within_tolerance',900],[5,'19:15:01','late',901]]){await session(id,'2027-01-15 19:00','2027-01-15 '+actual);const s=await read(id);assert.equal(s.punctuality,expected);assert.equal(s.deviation_seconds,delta);}
+ for(const [id,actual,expected,delta] of [[2,'18:55','early',-300],[3,'19:00','on_time',0],[4,'19:15','within_tolerance',900],[5,'19:15:01','late',901],[9,'19:15:00.000001','late',900.000001]]){await session(id,'2027-01-15 19:00','2027-01-15 '+actual);const s=await read(id);assert.equal(s.punctuality,expected);assert.equal(s.deviation_seconds,delta);}
  });
  await t.test('overnight and summer timestamps respect Athens instant semantics',async()=>{
  await session(6,'2027-07-15 23:00','2027-07-16 00:01','2027-07-16 07:00');const s=await read(6);assert.equal(s.deviation_seconds,3660);assert.equal(s.scheduled_start,'2027-07-15T20:00:00.000Z');assert.equal(s.actual_start,'2027-07-15T21:01:00.000Z');
