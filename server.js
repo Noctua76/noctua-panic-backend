@@ -7,6 +7,9 @@ const {sensitiveResponseCache, SAFE_ACCESS_LOG_FORMAT, safeRequestError} = requi
 const { Vonage } = require('@vonage/server-sdk');
 const pool = require("./db");
 const { readOpenIncidentCounts } = require("./incident-attention-counts");
+const { createGuardOperationalService } = require("./operations/guard-operational");
+const { registerGuardOperationalRoutes } = require("./operations/guard-operational-routes");
+const guardOperationalService = createGuardOperationalService({pool});
 const { createQuestionnaireRuntime } = require("./questionnaire/runtime");
 const { registerQuestionnaireRoutes } = require("./questionnaire/routes");
 const questionnaireRuntime = createQuestionnaireRuntime();
@@ -2782,7 +2785,7 @@ if (
     `
     UPDATE guard_sessions
     SET
-      logout_time = NOW(),
+      logout_time = CASE WHEN set_config('aegis.guard_logout_basis','database-session@'||md5(current_query()),true) IS NOT NULL THEN NOW() END,
       status = 'temporary_access_expired',
       last_heartbeat = NOW()
     WHERE id = $1
@@ -2832,6 +2835,8 @@ next();
 // ----------------------------------------------------------
 
 app.use(createTenantContextRouter({ pool, requireAuth }));
+
+registerGuardOperationalRoutes({app,pool,requireAuth,service:guardOperationalService});
 
 app.get("/auth/context", requireAuth, async (req, res) => {
   return res.json({
@@ -3521,7 +3526,7 @@ app.post(
           `
           UPDATE guard_sessions
           SET
-            logout_time = NOW(),
+            logout_time = CASE WHEN set_config('aegis.guard_logout_basis','database-session@'||md5(current_query()),true) IS NOT NULL THEN NOW() END,
             last_heartbeat = NOW(),
             status =
               'temporary_access_revoked'
@@ -4490,7 +4495,7 @@ async function expireGuardSessionsPastShiftGrace() {
       )
       UPDATE guard_sessions gs
       SET
-        logout_time = (NOW() AT TIME ZONE 'Europe/Athens'),
+        logout_time = CASE WHEN set_config('aegis.guard_logout_basis','Europe/Athens@'||md5(current_query()),true) IS NOT NULL THEN (NOW() AT TIME ZONE 'Europe/Athens') END,
         last_heartbeat = (NOW() AT TIME ZONE 'Europe/Athens'),
         status = 'shift_boundary_timeout'
       FROM expired_sessions expired
@@ -4673,7 +4678,7 @@ if (
     `
     UPDATE guard_sessions
     SET
-      logout_time = NOW(),
+      logout_time = CASE WHEN set_config('aegis.guard_logout_basis','database-session@'||md5(current_query()),true) IS NOT NULL THEN NOW() END,
       status = 'temporary_access_expired',
       last_heartbeat = NOW()
     WHERE guard_id = $1
@@ -4698,7 +4703,7 @@ const closedSessions = await pool.query(
   `
   UPDATE guard_sessions
   SET
-    logout_time = NOW(),
+    logout_time = CASE WHEN set_config('aegis.guard_logout_basis','database-session@'||md5(current_query()),true) IS NOT NULL THEN NOW() END,
     status = 'auto_closed',
     last_heartbeat = NOW()
   WHERE guard_id = $1
@@ -4763,7 +4768,7 @@ const scheduledShift =
   SELECT
   $1,
   $2,
-  (NOW() AT TIME ZONE 'Europe/Athens'),
+  CASE WHEN set_config('aegis.guard_login_basis','Europe/Athens@'||md5(current_query()),true) IS NOT NULL THEN (NOW() AT TIME ZONE 'Europe/Athens') END,
   (NOW() AT TIME ZONE 'Europe/Athens'),
   'online',
   $3,
@@ -5032,7 +5037,7 @@ app.post("/guard/logout", requireGuardAuth, async (req, res) => {
   `
   UPDATE guard_sessions
   SET
-    logout_time = (NOW() AT TIME ZONE 'Europe/Athens'),
+    logout_time = CASE WHEN set_config('aegis.guard_logout_basis','Europe/Athens@'||md5(current_query()),true) IS NOT NULL THEN (NOW() AT TIME ZONE 'Europe/Athens') END,
     status = 'logged_out',
     last_heartbeat = (NOW() AT TIME ZONE 'Europe/Athens')
   WHERE id = $1
@@ -5203,6 +5208,7 @@ LEFT JOIN guards g
       return res.json({
         status: "ok",
         guards: result.rows,
+        operational: await guardOperationalService.current(req.auth.effective_company_id),
       });
     } catch (err) {
       console.error("Active guards error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
@@ -7520,7 +7526,7 @@ async function resetGuardPassword(req, res) {
 
     const closed = await client.query(
       `UPDATE guard_sessions
-       SET logout_time = (NOW() AT TIME ZONE 'Europe/Athens'),
+       SET logout_time = CASE WHEN set_config('aegis.guard_logout_basis','Europe/Athens@'||md5(current_query()),true) IS NOT NULL THEN (NOW() AT TIME ZONE 'Europe/Athens') END,
            status = 'password_reset',
            last_heartbeat = (NOW() AT TIME ZONE 'Europe/Athens')
        WHERE guard_id = $1 AND logout_time IS NULL
@@ -14841,6 +14847,7 @@ async function startBackend() {
   startScheduledShiftGenerator();
   startShiftDelayMonitor();
   systemStatusService.startMonitor();
+  guardOperationalService.start();
 
   setInterval(() => {
     refreshTemporaryAccessExpirations().catch((error) => {

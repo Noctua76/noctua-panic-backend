@@ -307,7 +307,7 @@ async function changeCompanyStatus({
 
       const guardSessions = await client.query(
         `UPDATE guard_sessions gs
-            SET logout_time = COALESCE(gs.logout_time, NOW() AT TIME ZONE 'Europe/Athens'),
+            SET logout_time = COALESCE(gs.logout_time, CASE WHEN set_config('aegis.guard_logout_basis','Europe/Athens@'||md5(current_query()),true) IS NOT NULL THEN NOW() AT TIME ZONE 'Europe/Athens' END),
                 last_heartbeat = NOW() AT TIME ZONE 'Europe/Athens',
                 status = 'company_inactive'
            FROM guards g, sites s
