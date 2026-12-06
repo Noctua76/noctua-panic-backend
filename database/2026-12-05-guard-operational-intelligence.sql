@@ -64,6 +64,48 @@ CREATE INDEX guard_ops_due_observation ON guard_operational_patrol_observations(
 CREATE INDEX guard_ops_correction_observation ON guard_operational_patrol_observations(company_id,site_id,correction_key);
 CREATE INDEX guard_ops_schedule_observation ON guard_operational_patrol_observations(company_id,site_id,schedule_id);
 
+-- Durable incremental source discovery. Source-table keysets and per-schedule
+-- slot cursors are distinct from assessment history and never imply prior UI state.
+CREATE TABLE guard_operational_discovery_progress(stream text PRIMARY KEY,last_id bigint NOT NULL DEFAULT 0);
+INSERT INTO guard_operational_discovery_progress(stream) VALUES('schedules'),('random');
+CREATE TABLE guard_operational_discovery_jobs(
+ schedule_id bigint PRIMARY KEY,company_id integer NOT NULL,site_id integer NOT NULL,point_id bigint,
+ signature text NOT NULL,next_local_at timestamp,next_due_at timestamptz,last_discovered_at timestamptz
+);
+CREATE INDEX guard_ops_discovery_due ON guard_operational_discovery_jobs(next_due_at,schedule_id) WHERE next_due_at IS NOT NULL;
+CREATE INDEX guard_ops_discovery_company ON guard_operational_discovery_jobs(company_id,schedule_id);
+CREATE INDEX guard_ops_discovery_site ON guard_operational_discovery_jobs(site_id,schedule_id);
+CREATE INDEX guard_ops_discovery_point ON guard_operational_discovery_jobs(point_id,schedule_id);
+CREATE TABLE guard_operational_occurrences(
+ id bigserial UNIQUE,company_id integer NOT NULL,source_key text NOT NULL,site_id integer NOT NULL,
+ schedule_id bigint,schedule_type text NOT NULL,random_occurrence_id bigint,point_id bigint,
+ local_at timestamp NOT NULL,timezone text NOT NULL,scheduled_at timestamptz NOT NULL,
+ correction_key text NOT NULL,owner_count integer,coverage_limited boolean NOT NULL DEFAULT false,
+ priority smallint NOT NULL DEFAULT 1,next_assessment_at timestamptz,last_assessed_at timestamptz,
+ PRIMARY KEY(company_id,source_key)
+);
+CREATE INDEX guard_ops_occurrence_due ON guard_operational_occurrences(priority,next_assessment_at,id) WHERE next_assessment_at IS NOT NULL;
+CREATE INDEX guard_ops_occurrence_site ON guard_operational_occurrences(site_id,local_at,id);
+CREATE INDEX guard_ops_occurrence_company ON guard_operational_occurrences(company_id,local_at,id);
+CREATE INDEX guard_ops_occurrence_schedule ON guard_operational_occurrences(schedule_id,local_at,id);
+CREATE INDEX guard_ops_occurrence_point ON guard_operational_occurrences(point_id,local_at,id);
+CREATE INDEX guard_ops_occurrence_correction ON guard_operational_occurrences(company_id,site_id,correction_key);
+CREATE UNIQUE INDEX guard_ops_occurrence_random ON guard_operational_occurrences(random_occurrence_id) WHERE random_occurrence_id IS NOT NULL;
+CREATE INDEX guard_ops_occurrence_slot ON guard_operational_occurrences(company_id,site_id,schedule_id,schedule_type,local_at);
+CREATE TABLE guard_operational_coverage_totals(company_id integer PRIMARY KEY,ambiguous_patrols integer NOT NULL DEFAULT 0 CHECK(ambiguous_patrols>=0));
+CREATE TABLE guard_operational_discovery_rescans(
+ id bigserial PRIMARY KEY,event_key text UNIQUE NOT NULL,kind text NOT NULL,scope text NOT NULL,scope_id bigint NOT NULL,
+ from_at timestamp NOT NULL DEFAULT '-infinity',to_at timestamp NOT NULL DEFAULT 'infinity',
+ after_at timestamp NOT NULL DEFAULT '-infinity',after_id bigint NOT NULL DEFAULT 0,
+ due_at timestamptz NOT NULL DEFAULT clock_timestamp(),completed_at timestamptz
+);
+CREATE INDEX guard_ops_rescan_due ON guard_operational_discovery_rescans(due_at,id) WHERE completed_at IS NULL;
+-- Native range GiST needs no extension and bounds ownership lookups in history.
+CREATE INDEX guard_ops_session_window ON guard_sessions USING gist(tsrange(scheduled_shift_start,GREATEST(scheduled_shift_start,scheduled_shift_end),'[)')) WHERE scheduled_shift_start IS NOT NULL AND scheduled_shift_end>scheduled_shift_start;
+CREATE INDEX guard_ops_session_guard ON guard_sessions(guard_id,id);
+CREATE INDEX guard_ops_log_slot ON patrol_logs(site_id,schedule_id,schedule_type,scheduled_at);
+CREATE INDEX guard_ops_correction_scope ON patrol_corrections(company_id,site_id,occurrence_key,corrected_at DESC,id DESC);
+
 CREATE FUNCTION guard_ops_immutable_action() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN RAISE EXCEPTION 'OPERATIONAL_ACTIONS_IMMUTABLE'; END $$;
 CREATE TRIGGER guard_ops_actions_immutable BEFORE UPDATE OR DELETE ON guard_operational_actions FOR EACH ROW EXECUTE FUNCTION guard_ops_immutable_action();
@@ -110,7 +152,7 @@ END $$;
 -- Transactional outbox: no operational-ledger locks or source queries on Panic,
 -- login/logout or QR completion. Source transaction only appends a small receipt.
 CREATE TABLE guard_operational_source_events (
- id bigserial PRIMARY KEY, source_type text NOT NULL CHECK(source_type IN ('incident','session','patrol','correction','schedule')),
+ id bigserial PRIMARY KEY, source_type text NOT NULL CHECK(source_type IN ('incident','session','patrol','correction','schedule','random','point','company','interval','guard')),
  payload jsonb NOT NULL, captured_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  processed_at timestamptz
 );
@@ -119,21 +161,26 @@ CREATE INDEX guard_ops_capture_lookup ON guard_operational_source_events(source_
 CREATE FUNCTION guard_ops_enqueue() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  INSERT INTO guard_operational_source_events(source_type,payload)
- SELECT TG_ARGV[0],jsonb_object_agg(key,value) FROM jsonb_each(to_jsonb(NEW))
+ SELECT TG_ARGV[0],jsonb_object_agg(key,value)||CASE WHEN TG_ARGV[0]='session' THEN jsonb_build_object('_ownership_changed',TG_OP='INSERT' OR (to_jsonb(OLD)->'scheduled_shift_start',to_jsonb(OLD)->'scheduled_shift_end',to_jsonb(OLD)->'site_id',to_jsonb(OLD)->'guard_id') IS DISTINCT FROM (to_jsonb(NEW)->'scheduled_shift_start',to_jsonb(NEW)->'scheduled_shift_end',to_jsonb(NEW)->'site_id',to_jsonb(NEW)->'guard_id'),'_previous_window',CASE WHEN TG_OP='UPDATE' THEN jsonb_build_object('site_id',to_jsonb(OLD)->'site_id','scheduled_shift_start',to_jsonb(OLD)->'scheduled_shift_start','scheduled_shift_end',to_jsonb(OLD)->'scheduled_shift_end') ELSE NULL END) ELSE '{}'::jsonb END FROM jsonb_each(to_jsonb(NEW))
  WHERE key=ANY(CASE TG_ARGV[0]
  WHEN 'incident' THEN ARRAY['id','company_id','site_id','guard_ref','guard_session_id','trigger_time','resolved_time','status']
  WHEN 'correction' THEN ARRAY['id','company_id','site_id','occurrence_key','field_name','corrected_value','corrected_at']
  WHEN 'schedule' THEN ARRAY['id','site_id','active']
- WHEN 'session' THEN ARRAY['id','guard_id','site_id','login_time','logout_time']
+ WHEN 'random' THEN ARRAY['id','company_id','site_id']
+ WHEN 'point' THEN ARRAY['id','active']
+ WHEN 'company' THEN ARRAY['id','timezone']
+ WHEN 'interval' THEN ARRAY['id','company_id','started_at','ended_at']
+ WHEN 'guard' THEN ARRAY['id','company_id','access_mode']
+ WHEN 'session' THEN ARRAY['id','guard_id','site_id','login_time','logout_time','scheduled_shift_start','scheduled_shift_end']
  ELSE ARRAY['id','site_id','guard_id','session_id','schedule_id','schedule_type','scheduled_at','random_occurrence_id','completion_status','patrol_time'] END);
  RETURN NEW;
 END $$;
 CREATE TRIGGER guard_ops_incident_source AFTER INSERT OR UPDATE OF status ON incidents FOR EACH ROW EXECUTE FUNCTION guard_ops_enqueue('incident');
-CREATE TRIGGER guard_ops_session_source AFTER INSERT OR UPDATE OF logout_time ON guard_sessions FOR EACH ROW EXECUTE FUNCTION guard_ops_enqueue('session');
+CREATE TRIGGER guard_ops_session_source AFTER INSERT OR UPDATE OF logout_time,scheduled_shift_start,scheduled_shift_end,site_id,guard_id ON guard_sessions FOR EACH ROW EXECUTE FUNCTION guard_ops_enqueue('session');
 CREATE TRIGGER guard_ops_patrol_source AFTER INSERT ON patrol_logs FOR EACH ROW EXECUTE FUNCTION guard_ops_enqueue('patrol');
 
 CREATE TRIGGER guard_ops_correction_source AFTER INSERT ON patrol_corrections FOR EACH ROW EXECUTE FUNCTION guard_ops_enqueue('correction');
-CREATE TRIGGER guard_ops_schedule_source AFTER UPDATE OF active ON patrol_schedules FOR EACH ROW WHEN (OLD.active IS DISTINCT FROM NEW.active) EXECUTE FUNCTION guard_ops_enqueue('schedule');
+CREATE TRIGGER guard_ops_schedule_source AFTER INSERT OR UPDATE OF active,start_time,interval_hours,scheduled_date,scheduled_time,schedule_type,site_id,patrol_point_id,created_at ON patrol_schedules FOR EACH ROW EXECUTE FUNCTION guard_ops_enqueue('schedule');
 
 REVOKE ALL ON FUNCTION guard_ops_apply(integer,integer,integer,integer,text,text,text,text,text,boolean,timestamptz,bigint,text,timestamptz,timestamptz,text,text) FROM PUBLIC;
 
@@ -146,3 +193,9 @@ BEGIN
  RETURN NEW;
 END $$;
 CREATE TRIGGER guard_ops_receipt_integrity BEFORE UPDATE OR DELETE ON guard_operational_source_events FOR EACH ROW EXECUTE FUNCTION guard_ops_receipt_integrity();
+
+CREATE TRIGGER guard_ops_random_discovery AFTER INSERT ON random_patrol_occurrences FOR EACH ROW EXECUTE FUNCTION guard_ops_enqueue('random');
+CREATE TRIGGER guard_ops_point_discovery AFTER UPDATE OF active ON patrol_points FOR EACH ROW WHEN (OLD.active IS DISTINCT FROM NEW.active) EXECUTE FUNCTION guard_ops_enqueue('point');
+CREATE TRIGGER guard_ops_company_discovery AFTER UPDATE OF timezone ON companies FOR EACH ROW WHEN (OLD.timezone IS DISTINCT FROM NEW.timezone) EXECUTE FUNCTION guard_ops_enqueue('company');
+CREATE TRIGGER guard_ops_interval_discovery AFTER INSERT OR UPDATE ON company_inactive_intervals FOR EACH ROW EXECUTE FUNCTION guard_ops_enqueue('interval');
+CREATE TRIGGER guard_ops_guard_discovery AFTER UPDATE OF access_mode,company_id ON guards FOR EACH ROW WHEN ((OLD.access_mode,OLD.company_id) IS DISTINCT FROM (NEW.access_mode,NEW.company_id)) EXECUTE FUNCTION guard_ops_enqueue('guard');

@@ -3,7 +3,7 @@ const {Pool}=require('pg'),express=require('express');
 const {createGuardOperationalService,RULES,connectBounded,readOnly}=require('../operations/guard-operational');
 const {registerGuardOperationalRoutes}=require('../operations/guard-operational-routes');
 const url=process.env.TEST_DATABASE_URL;
-test('real PostgreSQL guard intelligence: durable concurrent sources, severity, patrols, permissions, history and restart',{skip:!url&&'TEST_DATABASE_URL required',timeout:120000},async t=>{
+test('real PostgreSQL guard intelligence: durable concurrent sources, severity, patrols, permissions, history and restart',{skip:!url&&'TEST_DATABASE_URL required',timeout:240000},async t=>{
  assert.ok(['localhost','127.0.0.1','::1'].includes(new URL(url).hostname),'isolated database only');
  const admin=new Pool({connectionString:url}),schema='guard_ops_'+process.pid+'_'+Date.now();await admin.query(`CREATE SCHEMA ${schema}`);
  const pool=new Pool({connectionString:url,options:`-c search_path=${schema}`,max:8});let server;
@@ -16,7 +16,7 @@ test('real PostgreSQL guard intelligence: durable concurrent sources, severity, 
    CREATE TABLE random_patrol_days(id bigint PRIMARY KEY,company_id integer,site_id integer,patrol_point_id integer,timezone text);CREATE TABLE random_patrol_occurrences(id bigint PRIMARY KEY,company_id integer,site_id integer,random_patrol_day_id bigint,scheduled_at timestamp);
    CREATE TABLE patrol_logs(id bigserial PRIMARY KEY,site_id integer,guard_id integer,session_id integer,schedule_id bigint,schedule_type text,scheduled_at timestamp,random_occurrence_id bigint,completion_status text,patrol_time timestamptz DEFAULT NOW());
    CREATE TABLE patrol_corrections(id bigserial PRIMARY KEY,company_id integer DEFAULT 1,site_id integer DEFAULT 1,occurrence_key text,field_name text,corrected_value text,corrected_at timestamptz DEFAULT NOW());
-   CREATE FUNCTION is_company_operational_at(integer,timestamp,text) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+   CREATE TABLE company_inactive_intervals(id bigserial PRIMARY KEY,company_id integer,started_at timestamptz,ended_at timestamptz);CREATE FUNCTION is_company_operational_at(integer,timestamp,text) RETURNS boolean LANGUAGE sql AS 'SELECT true';
    INSERT INTO companies VALUES(1,'Europe/Athens'),(2,'America/New_York');INSERT INTO sites VALUES(1,1,'North'),(2,1,'West'),(3,2,'Tenant Two');INSERT INTO guards VALUES(1,1,'Guard Alpha','standard'),(2,1,'Guard Beta','standard'),(3,2,'Other Tenant','standard');INSERT INTO users VALUES(1),(2);
    INSERT INTO guard_sessions(id,guard_id,site_id,scheduled_shift_start,scheduled_shift_end) VALUES(10,1,1,(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '3 hours',(NOW() AT TIME ZONE 'Europe/Athens')+INTERVAL '3 hours'),(20,2,2,NULL,NULL),(30,3,3,NULL,NULL);
    INSERT INTO incidents(company_id,site_id,guard_ref,status,trigger_time) VALUES(1,1,1,'active',NOW()-INTERVAL '2 days');`);
@@ -189,6 +189,59 @@ test('real PostgreSQL guard intelligence: durable concurrent sources, severity, 
    assert.ok(Number((await pool.query('SELECT COUNT(*) FROM guard_operational_source_events WHERE processed_at IS NULL')).rows[0].count)>0);await svc.reconcile();
    assert.equal((await pool.query('SELECT COUNT(*) FROM guard_operational_history WHERE incident_id=$1',[incidentId])).rows[0].count,'1');
   });
+  await t.test('complete incremental discovery from 10,000 real recurring source occurrences: durable cursors, bounded growth, restart, late sources/corrections and tenant coverage',async()=>{
+   const {OCCURRENCES_SQL,OWNERS_SQL,COVERAGE_SQL}=require('../operations/guard-operational-discovery');
+   // These are actual source schedules/sessions/logs, never preconstructed
+   // observations or materialized occurrences. Past source receipts are seeded as
+   // processed to model historical records that exist when recovery starts.
+   await pool.query(`UPDATE guard_operational_runtime SET activated_at=NOW()-INTERVAL '10020 hours';
+    INSERT INTO sites VALUES(5,1,'Discovery History'),(6,2,'Ambiguous Other Tenant');INSERT INTO guards VALUES(5,1,'Discovery Guard','standard'),(6,2,'Other Shift A','standard'),(7,2,'Other Shift B','standard');INSERT INTO patrol_points VALUES(5,true),(6,true);
+    INSERT INTO guard_sessions(id,guard_id,site_id,login_time,logout_time,scheduled_shift_start,scheduled_shift_end)
+    SELECT 100000+n,5,5,(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '9999 hours 30 minutes'+n*INTERVAL '8 hours',CASE WHEN n<1249 THEN (NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '9999 hours 30 minutes'+(n+1)*INTERVAL '8 hours' END,(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '9999 hours 30 minutes'+n*INTERVAL '8 hours',(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '9999 hours 30 minutes'+(n+1)*INTERVAL '8 hours' FROM generate_series(0,1249) n;
+    INSERT INTO guard_sessions(id,guard_id,site_id,scheduled_shift_start,scheduled_shift_end) SELECT 200000+n,6+n,6,(NOW() AT TIME ZONE 'America/New_York')-INTERVAL '9 hours 30 minutes',(NOW() AT TIME ZONE 'America/New_York')+INTERVAL '30 minutes' FROM generate_series(0,1) n;
+    UPDATE guard_operational_source_events SET processed_at=clock_timestamp() WHERE processed_at IS NULL AND source_type='session' AND (payload->>'site_id')::integer IN(5,6);`);
+   const recurring=(await pool.query("INSERT INTO patrol_schedules(site_id,patrol_point_id,schedule_type,interval_hours,start_time,created_at) SELECT 5,5,'recurring',1,((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '9999 hours 30 minutes')::time,((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '9999 hours 30 minutes') AT TIME ZONE 'Europe/Athens' RETURNING id")).rows[0].id;
+   await pool.query(`INSERT INTO patrol_logs(site_id,guard_id,session_id,schedule_id,schedule_type,scheduled_at,completion_status,patrol_time)
+    SELECT 5,5,100000+FLOOR(n/8),ps.id,'recurring',(ps.created_at AT TIME ZONE 'Europe/Athens')::date+ps.start_time+n*INTERVAL '1 hour','completed',((ps.created_at AT TIME ZONE 'Europe/Athens')::date+ps.start_time+n*INTERVAL '1 hour'+INTERVAL '5 minutes') AT TIME ZONE 'Europe/Athens' FROM patrol_schedules ps CROSS JOIN generate_series(0,9999) n WHERE ps.id=${recurring};
+    UPDATE guard_operational_source_events SET processed_at=clock_timestamp() WHERE processed_at IS NULL AND source_type='patrol' AND (payload->>'site_id')::integer=5;
+    INSERT INTO random_patrol_days VALUES(10000,2,6,6,'America/New_York');INSERT INTO random_patrol_occurrences SELECT 10000+n,2,6,10000,(NOW() AT TIME ZONE 'America/New_York')-INTERVAL '9 hours 30 minutes'+n*INTERVAL '1 hour' FROM generate_series(0,9) n;`);
+   assert.equal((await pool.query('SELECT COUNT(*) FROM guard_operational_occurrences WHERE schedule_id=$1',[recurring])).rows[0].count,'0');
+   const panic=(await pool.query("INSERT INTO incidents(company_id,site_id,guard_ref,guard_session_id,status) VALUES(1,5,5,101249,'active') RETURNING id")).rows[0].id;
+   const started=Date.now(),metrics=[];let passes=0,totalSlots=0,maxMs=0;
+   const run=async service=>{const time=Date.now(),work=await service.reconcile();assert.ok(work);maxMs=Math.max(maxMs,Date.now()-time);const d=work.discovery;assert.ok(d.slotsExpanded<=200&&d.catalogRows<=400&&d.assessed<=200&&d.ownerCandidates<=400&&d.rescanRows<=200);metrics.push(d);totalSlots+=d.slotsExpanded;passes++;return work;};
+   await run(svc);assert.ok((await pool.query('SELECT id FROM guard_operational_history WHERE incident_id=$1 AND ended_at IS NULL',[panic])).rowCount);assert.ok(Number((await pool.query('SELECT COUNT(*) FROM guard_operational_occurrences WHERE schedule_id=$1',[recurring])).rows[0].count)<=200);
+   const count=async()=>Number((await pool.query('SELECT COUNT(*) FROM guard_operational_patrol_observations WHERE schedule_id=$1 AND last_evaluated_at IS NOT NULL',[recurring])).rows[0].count);
+   const restarted={reconcile:async()=>JSON.parse(execFileSync(process.execPath,['-e',`const{Pool}=require('pg');const{createGuardOperationalService}=require('./operations/guard-operational');const p=new Pool({connectionString:process.env.TEST_DATABASE_URL,options:'-c search_path=${schema}'});createGuardOperationalService({pool:p}).reconcile().then(w=>{if(!w)throw Error('recovery failed');console.log(JSON.stringify(w));return p.end()}).catch(()=>process.exit(1))`],{cwd:path.join(__dirname,'..'),env:process.env,timeout:65000,encoding:'utf8'}))};
+   while(await count()<10000){assert.ok(passes<70,JSON.stringify({passes,count:await count(),last:metrics.at(-1),slots:totalSlots}));if(passes%10===0)console.log('DISCOVERY_PROGRESS',JSON.stringify({passes,count:await count(),slots:totalSlots,last:metrics.at(-1)}));await run(passes===3?restarted:svc);}
+   for(let i=0;i<4;i++)await run(svc);
+   assert.equal((await pool.query('SELECT COUNT(*) FROM guard_operational_occurrences WHERE schedule_id=$1',[recurring])).rows[0].count,'10000');assert.equal(await count(),10000);
+   assert.equal(totalSlots,10000);assert.equal((await svc.current(1)).coverage.ambiguous_patrols>=0,true);assert.equal((await svc.current(2)).coverage.ambiguous_patrols,10);
+   const warm=await run(createGuardOperationalService({pool,logger:{error:()=>{}}}));assert.deepEqual(warm.discovery,{catalogRows:0,scheduleJobs:0,slotsExpanded:0,generated:0,rescanRows:0,assessed:0,ownerCandidates:0});
+   const target=(await pool.query('SELECT * FROM guard_operational_occurrences WHERE schedule_id=$1 ORDER BY local_at LIMIT 1',[recurring])).rows[0];
+   await pool.query("INSERT INTO patrol_corrections(company_id,site_id,occurrence_key,field_name,corrected_value) VALUES(1,5,$1,'outcome','MISSED')",[target.correction_key]);const corrected=await run(svc);assert.equal(corrected.discovery.assessed,1);assert.equal(corrected.discovery.slotsExpanded,0);assert.ok((await pool.query('SELECT id FROM guard_operational_history WHERE company_id=1 AND source_key=$1 AND ended_at IS NULL',[target.source_key])).rowCount);
+   await pool.query("INSERT INTO patrol_corrections(company_id,site_id,occurrence_key,field_name,corrected_value) VALUES(1,5,$1,'outcome','COMPLETED')",[target.correction_key]);await run(svc);assert.equal((await pool.query('SELECT id FROM guard_operational_history WHERE company_id=1 AND source_key=$1 AND ended_at IS NULL',[target.source_key])).rowCount,0);
+   // Lower source ID commits after a higher keyset watermark: its transactional
+   // receipt must still register it; an ID-only polling cursor would lose it.
+   const late=await pool.connect();await late.query('BEGIN');await late.query("INSERT INTO patrol_schedules(id,site_id,patrol_point_id,schedule_type,scheduled_date,scheduled_time) SELECT 400000,5,5,'manual',((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '4 minutes')::date,((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '4 minutes')::time");
+   await pool.query("INSERT INTO patrol_schedules(id,site_id,patrol_point_id,schedule_type,scheduled_date,scheduled_time) SELECT 500000,5,5,'manual',((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '3 minutes')::date,((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '3 minutes')::time");await run(svc);
+   try{await late.query('COMMIT');}finally{late.release();}await run(svc);assert.equal((await pool.query('SELECT COUNT(*) FROM guard_operational_occurrences WHERE schedule_id=400000')).rows[0].count,'1');
+   const activeBefore=(await pool.query('SELECT COUNT(*) FROM guard_operational_history WHERE guard_id=5 AND ended_at IS NULL')).rows[0].count;assert.ok(Number(activeBefore)>1);
+   // Relevant ownership changes recheck only the small affected window; they do
+   // not reset or reconstruct the 10,000 old source slots.
+   await pool.query("INSERT INTO guard_sessions(id,guard_id,site_id,scheduled_shift_start,scheduled_shift_end) SELECT 300000,2,5,(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '10 minutes',(NOW() AT TIME ZONE 'Europe/Athens')+INTERVAL '1 hour'");const windowChange=await run(svc);assert.equal(windowChange.discovery.slotsExpanded,0);assert.ok(windowChange.discovery.rescanRows<=3);assert.equal((await pool.query('SELECT owner_count FROM guard_operational_occurrences WHERE schedule_id=400000')).rows[0].owner_count,2);assert.ok((await pool.query('SELECT id FROM guard_operational_history WHERE incident_id=$1 AND ended_at IS NULL',[panic])).rowCount);
+   await pool.query("UPDATE guard_sessions SET scheduled_shift_end=(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '5 minutes' WHERE id=300000");await run(svc);assert.equal((await pool.query('SELECT owner_count FROM guard_operational_occurrences WHERE schedule_id=400000')).rows[0].owner_count,1);
+   await pool.query("UPDATE patrol_schedules SET scheduled_time=scheduled_time+INTERVAL '20 seconds' WHERE id=400000");const scheduleChange=await run(svc);assert.ok(scheduleChange.discovery.slotsExpanded<=1);assert.equal((await pool.query('SELECT COUNT(*) FROM guard_operational_occurrences WHERE schedule_id=400000')).rows[0].count,'2');
+
+   const plans={};const plan=async(name,sql,params)=>{plans[name]=(await pool.query('EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) '+sql,params)).rows[0]['QUERY PLAN'][0];};
+   const cursor=(await pool.query('SELECT next_local_at::text AS at FROM guard_operational_discovery_jobs WHERE schedule_id=$1',[recurring])).rows[0].at;
+   await pool.query('ANALYZE guard_sessions;ANALYZE guard_operational_occurrences;ANALYZE patrol_schedules');
+   await plan('bounded_historical_page',OCCURRENCES_SQL,[recurring,target.local_at,200]);await plan('steady_due_index','SELECT id FROM guard_operational_occurrences WHERE next_assessment_at<=clock_timestamp() ORDER BY priority,next_assessment_at,id LIMIT 200',[]);
+   await plan('steady_schedule_cursor',OCCURRENCES_SQL,[recurring,cursor,200]);await plan('owner_range_lookup',require('../operations/guard-operational-discovery').OWNERS_SQL,[1,5,target.local_at]);await plan('coverage_primary_key',COVERAGE_SQL,[2]);await plan('source_catalog_keyset','SELECT id FROM patrol_schedules WHERE id>$1 ORDER BY id LIMIT 200',[500000]);
+   const allNodes=node=>[node,...(node.Plans||[]).flatMap(allNodes)];const series=allNodes(plans.steady_schedule_cursor.Plan).filter(n=>n['Node Type']==='Function Scan');assert.ok(series.every(n=>(n['Actual Rows']||0)<=200));assert.equal(plans.bounded_historical_page.Plan['Actual Rows'],200);assert.ok(allNodes(plans.owner_range_lookup.Plan).some(n=>n['Index Name']==='guard_ops_session_window'));assert.equal(warm.discovery.slotsExpanded,0);assert.ok(maxMs<50000);
+   const evidence={sourceOccurrences:10000,sourceKind:'real recurring schedules + 1250 real scheduled sessions + real completion logs',passes,totalSlotsExpanded:totalSlots,maximumSlotsPerPass:Math.max(...metrics.map(m=>m.slotsExpanded)),maximumOwnerCandidatesPerPass:Math.max(...metrics.map(m=>m.ownerCandidates)),steadyState:warm.discovery,restartPreservedProgress:true,recoveryUsedSeparateNodeProcess:true,lateLowIdRecovered:true,sourceWindowAndCalendarChangesBounded:true,lateCorrectionAssessedOne:true,tenant2AmbiguousOccurrences:10,newPanicVisibleInFirstPass:true,maximumPassMilliseconds:maxMs,totalMilliseconds:Date.now()-started,plans};
+   if(process.env.AEGIS_DISCOVERY_EVIDENCE_FILE)fs.writeFileSync(process.env.AEGIS_DISCOVERY_EVIDENCE_FILE,JSON.stringify(evidence,null,2));console.log('OPERATIONAL_SOURCE_DISCOVERY_EVIDENCE',JSON.stringify({...evidence,plans:undefined}));
+   await pool.query("UPDATE incidents SET status='resolved',resolved_time=clock_timestamp() WHERE id=$1",[panic]);await svc.reconcile();
+  });
   await t.test('pool saturation and slow statements fail boundedly and release connections',async()=>{
    const single=new Pool({connectionString:url,options:`-c search_path=${schema}`,max:1});const held=await single.connect();
    try{const before=Date.now();await assert.rejects(connectBounded(single),/OPS_POOL_DEADLINE/);assert.ok(Date.now()-before<6500);}
@@ -204,9 +257,10 @@ test('real PostgreSQL guard intelligence: durable concurrent sources, severity, 
     execFileSync(path.join(bin,'pg_dump'),['--dbname',url,'--schema',schema,'--inserts','--file',archive],{timeout:15000});
     const sql=fs.readFileSync(archive,'utf8').replaceAll(schema,restored).split('\n').filter(l=>!l.startsWith('\\')).join('\n');
     await admin.query(sql);
-    for(const table of ['guard_operational_history','guard_operational_actions','guard_operational_runtime','guard_operational_source_events']){
+    for(const table of ['guard_operational_history','guard_operational_actions','guard_operational_runtime','guard_operational_source_events','guard_operational_discovery_progress','guard_operational_discovery_jobs','guard_operational_occurrences','guard_operational_coverage_totals','guard_operational_discovery_rescans']){
      const before=(await pool.query('SELECT COUNT(*) FROM '+table)).rows[0].count;const after=(await admin.query('SELECT COUNT(*) FROM '+restored+'.'+table)).rows[0].count;assert.equal(after,before);
     }
+    assert.deepEqual((await pool.query('SELECT * FROM guard_operational_discovery_progress ORDER BY stream')).rows,(await admin.query('SELECT * FROM '+restored+'.guard_operational_discovery_progress ORDER BY stream')).rows);
    }finally{await admin.query('DROP SCHEMA IF EXISTS '+restored+' CASCADE');fs.rmSync(temp,{recursive:true,force:true});}
   });
  }finally{svc.stop();if(server)await new Promise(r=>server.close(r));await pool.end();await admin.query(`DROP SCHEMA ${schema} CASCADE`);await admin.end();}
