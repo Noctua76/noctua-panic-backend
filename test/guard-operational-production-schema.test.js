@@ -56,9 +56,9 @@ test('complete production schema: migration, runtime, reassignment, missing owne
   await settle();assert.equal(await count('SELECT count(*)::int AS n FROM guard_operational_history WHERE guard_id=1 AND ended_at IS NULL'),0);
   await assert.rejects(pool.query('UPDATE guard_operational_history SET company_id=2 WHERE id=$1',[history.id]),/OPERATIONAL_HISTORY_IMMUTABLE/);
  });
- await t.test('missing assignment, same-tenant Site moves, session reassignment and malformed source ownership cannot create false Attention',async()=>{
+ await t.test('missing assignment, same-tenant Site moves preserve explicit session ownership; reassignment cannot create false attribution',async()=>{
   await pool.query('UPDATE guards SET site_id=NULL WHERE id=1');await settle();assert.equal(await count('SELECT count(*)::int AS n FROM guard_operational_history WHERE guard_id=1 AND ended_at IS NULL'),0);
-  await pool.query('UPDATE guards SET site_id=3 WHERE id=1');await settle();assert.equal(await count("SELECT count(*)::int AS n FROM guard_operational_history WHERE guard_id=1 AND source_type IN ('session','patrol') AND ended_at IS NULL"),0);
+  await pool.query('UPDATE guards SET site_id=3 WHERE id=1');await settle();assert.ok(await count("SELECT count(*)::int AS n FROM guard_operational_history WHERE guard_id=1 AND source_type='session' AND ended_at IS NULL"),'an explicit same-company session is not invalidated by an assigned-Site move');
   // Explicit guard_ref in the same tenant preserves unresolved Panic even when
   // the assigned Site differs; no Site-only inference is ever used.
   assert.equal((await service.current(1)).guards.find(g=>g.guard_id===1).severity,'critical');

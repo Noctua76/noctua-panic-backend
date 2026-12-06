@@ -128,7 +128,6 @@ CREATE FUNCTION guard_ops_owner_valid(c integer,g integer,s integer,gs integer,k
  SELECT EXISTS(SELECT 1 FROM guards guard JOIN sites owned ON owned.id=guard.site_id
  JOIN sites source ON source.id=s AND source.company_id=c
  WHERE guard.id=g AND owned.company_id=c AND guard.access_mode='standard'
- AND (kind='incident' OR guard.site_id=s)
  AND (gs IS NULL OR EXISTS(SELECT 1 FROM guard_sessions session WHERE session.id=gs AND session.guard_id=g AND session.site_id=s))
  AND (kind<>'incident' OR EXISTS(SELECT 1 FROM incidents i WHERE i.id=incident AND i.company_id=c AND i.site_id=s AND i.guard_ref=g AND i.guard_session_id IS NOT DISTINCT FROM gs)));
 $$;

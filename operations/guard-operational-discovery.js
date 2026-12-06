@@ -21,7 +21,7 @@ const OCCURRENCES_SQL=`WITH source AS MATERIALIZED (
 // Coverage is maintained by per-occurrence deltas; no historical scan at read time.
 const COVERAGE_SQL='SELECT ambiguous_patrols FROM guard_operational_coverage_totals WHERE company_id=$1';
 const OWNERS_SQL=`SELECT gs.id AS session_id,gs.guard_id,gs.scheduled_shift_end::text AS scheduled_shift_end
- FROM guard_sessions gs JOIN guards g ON g.id=gs.guard_id AND g.site_id=gs.site_id AND g.access_mode='standard' JOIN sites owned ON owned.id=g.site_id AND owned.company_id=$1
+ FROM guard_sessions gs JOIN guards g ON g.id=gs.guard_id AND g.access_mode='standard' JOIN sites owned ON owned.id=g.site_id AND owned.company_id=$1
  WHERE gs.site_id=$2 AND gs.scheduled_shift_start IS NOT NULL AND gs.scheduled_shift_end>gs.scheduled_shift_start
  AND tsrange(gs.scheduled_shift_start,GREATEST(gs.scheduled_shift_start,gs.scheduled_shift_end),'[)') @> $3::timestamp LIMIT 2`;
 

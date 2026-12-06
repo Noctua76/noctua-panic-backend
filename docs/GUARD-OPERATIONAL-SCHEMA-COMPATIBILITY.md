@@ -4,7 +4,10 @@
 
 A Guard has no `company_id`. Tenant ownership is exclusively
 `guards.site_id -> sites.id -> sites.company_id`. No source-table column is added.
-A session/patrol owner must also be assigned to that session's Site. A Panic is
+Session/patrol attribution still uses the explicit scheduled session at the source
+Site. A same-Company assigned-Site move does not invalidate that proven session;
+current assignment is the tenant boundary, not a replacement for session ownership.
+A Panic is
 linked explicitly through `incidents.guard_ref`, with incident Site/Company and
 optional session association validated; same-Site presence never assigns a Panic.
 An explicitly linked unresolved Panic can remain Critical after logout or a move
