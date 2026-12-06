@@ -52,7 +52,8 @@ const OCCURRENCES_SQL = `
  FROM scoped WHERE owner_count=1 AND NOT EXISTS(SELECT 1 FROM guard_operational_patrol_observations seen WHERE seen.company_id=scoped.company_id AND seen.source_key=scoped.schedule_type||':'||COALESCE(scoped.random_occurrence_id,scoped.schedule_id)::text||':'||scoped.scheduled_utc::text)
  ORDER BY scoped.local_at,scoped.company_id,scoped.guard_id LIMIT 200`;
 const COVERAGE_SQL=OCCURRENCES_SQL.slice(0,OCCURRENCES_SQL.indexOf(' SELECT scoped.*'))+` SELECT company_id,COUNT(DISTINCT ROW(site_id,schedule_type,schedule_id,random_occurrence_id,local_at))::integer AS count FROM scoped WHERE owner_count>1
- AND NOT EXISTS(SELECT 1 FROM patrol_logs pl WHERE pl.site_id=scoped.site_id AND ((scoped.random_occurrence_id IS NOT NULL AND pl.random_occurrence_id=scoped.random_occurrence_id) OR (scoped.random_occurrence_id IS NULL AND pl.schedule_id=scoped.schedule_id AND COALESCE(pl.schedule_type,'recurring')=scoped.schedule_type AND pl.scheduled_at=scoped.local_at)))
+ AND COALESCE((SELECT pc.corrected_value FROM patrol_corrections pc WHERE pc.company_id=scoped.company_id AND pc.site_id=scoped.site_id AND pc.field_name='outcome' AND pc.occurrence_key=CASE scoped.schedule_type WHEN 'manual' THEN 'manual-missed-'||scoped.schedule_id WHEN 'random' THEN 'random-missed-'||scoped.random_occurrence_id ELSE 'recurring-missed-'||scoped.schedule_id||'-'||EXTRACT(EPOCH FROM scoped.local_at)::text END ORDER BY pc.corrected_at DESC,pc.id DESC LIMIT 1),
+ CASE WHEN EXISTS(SELECT 1 FROM patrol_logs pl WHERE pl.site_id=scoped.site_id AND ((scoped.random_occurrence_id IS NOT NULL AND pl.random_occurrence_id=scoped.random_occurrence_id) OR (scoped.random_occurrence_id IS NULL AND pl.schedule_id=scoped.schedule_id AND COALESCE(pl.schedule_type,'recurring')=scoped.schedule_type AND pl.scheduled_at=scoped.local_at))) THEN 'COMPLETED' ELSE 'MISSED' END)='MISSED'
  GROUP BY company_id`;
 const BATCH_SIZE=200;
 

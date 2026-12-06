@@ -176,6 +176,10 @@ test('real PostgreSQL guard intelligence: durable concurrent sources, severity, 
    // A second actual scheduled-session owner conflicts with Guard Alpha.
    await pool.query("UPDATE guard_sessions SET scheduled_shift_end=(NOW() AT TIME ZONE 'Europe/Athens')+INTERVAL '1 hour' WHERE id=11;INSERT INTO patrol_schedules(site_id,patrol_point_id,schedule_type,scheduled_date,scheduled_time) SELECT 1,1,'manual',((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '2 minutes')::date,((NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '2 minutes')::time");await svc.reconcile();
    const first=await svc.current(1),second=await svc.current(2);assert.equal(first.coverage.status,'limited');assert.ok(first.coverage.ambiguous_patrols>0);assert.equal(second.coverage.ambiguous_patrols,0);assert.equal(second.coverage.status,'no_known_ambiguity');assert.ok(!first.guards.some(g=>g.causes.some(c=>c.reason_code==='AMBIGUOUS_OWNER')));
+   const slot=(await pool.query("SELECT * FROM patrol_schedules WHERE site_id=1 AND schedule_type='manual' ORDER BY id DESC LIMIT 1")).rows[0];
+   await pool.query("INSERT INTO patrol_logs(site_id,guard_id,session_id,schedule_id,schedule_type,scheduled_at,completion_status) SELECT 1,1,10,id,'manual',scheduled_date+scheduled_time,'completed' FROM patrol_schedules WHERE id=$1",[slot.id]);await svc.reconcile();const completed=await svc.current(1);assert.equal(completed.coverage.ambiguous_patrols,first.coverage.ambiguous_patrols-1);
+   await pool.query("INSERT INTO patrol_corrections(company_id,site_id,occurrence_key,field_name,corrected_value) VALUES(1,1,$1,'outcome','MISSED')",['manual-missed-'+slot.id]);await svc.reconcile();assert.equal((await svc.current(1)).coverage.ambiguous_patrols,first.coverage.ambiguous_patrols);
+
   });
   await t.test('source reconciliation retains capture boundaries even when the close receipt is behind its bounded batch',async()=>{
    const h=(await pool.query('SELECT id FROM guard_operational_history WHERE incident_id=$1 AND ended_at IS NULL',[incidentId])).rows[0];assert.ok(h);
