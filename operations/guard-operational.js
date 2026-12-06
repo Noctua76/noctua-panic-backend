@@ -1,3 +1,4 @@
+const {SESSION_SNAPSHOT_JOIN,SESSION_SNAPSHOT_FIELDS,shiftPunctuality}=require('./guard-shift-punctuality');
 const { PATROL_TIMING } = require('../patrol/lifecycle');
 
 const MONITOR_MS = 60_000;
@@ -134,6 +135,13 @@ function createGuardOperationalService({pool,logger=console}) {
     CASE WHEN bool_or(h.severity='critical') THEN 'critical' WHEN bool_or(h.severity='attention') THEN 'attention' ELSE 'normal' END AS severity,
     COALESCE(jsonb_agg(jsonb_build_object('id',h.id,'reason_code',h.reason_code,'description',h.description,'severity',h.severity,'started_at',h.started_at,'observed_at',h.observed_at,'source_started_at',h.source_started_at,'source_start_basis',h.source_start_basis,'source_start_captured_at',h.source_start_captured_at,'incident_id',h.incident_id,'site_id',h.site_id,'site_name',h.site_name,'session_id',h.session_id,'acknowledged_at',h.acknowledged_at,'assessment_duration_seconds',GREATEST(0,FLOOR(EXTRACT(EPOCH FROM(clock_timestamp()-h.started_at)))),'duration_seconds',GREATEST(0,FLOOR(EXTRACT(EPOCH FROM(clock_timestamp()-h.started_at)))) ) ORDER BY CASE h.severity WHEN 'critical' THEN 0 ELSE 1 END,h.started_at) FILTER(WHERE h.severity<>'normal'),'[]') AS causes
     FROM guard_operational_history h WHERE h.company_id=$1 AND h.ended_at IS NULL AND guard_ops_owner_valid(h.company_id,h.guard_id,h.site_id,h.session_id,h.source_type,h.incident_id) GROUP BY h.guard_id,h.guard_name,h.site_id,h.site_name ORDER BY h.site_id,h.guard_id`,[companyId]);
+   const duty=await c.query(`SELECT h.guard_id,h.site_id,h.session_id,h.source_started_at,h.source_ended_at,h.ended_at,${SESSION_SNAPSHOT_FIELDS}
+    FROM guard_operational_history h ${SESSION_SNAPSHOT_JOIN}
+    WHERE h.company_id=$1 AND h.source_type='session' AND h.ended_at IS NULL
+    AND guard_ops_owner_valid(h.company_id,h.guard_id,h.site_id,h.session_id,h.source_type,h.incident_id)`,[companyId]);
+   const shifts=new Map();
+   for(const h of duty.rows){const key=h.guard_id+':'+h.site_id;if(!shifts.has(key))shifts.set(key,[]);shifts.get(key).push(shiftPunctuality(h));}
+   for(const row of rows.rows)row.duty_sessions=shifts.get(row.guard_id+':'+row.site_id)||[];
    const ambiguous=Number((await c.query(COVERAGE_SQL,[companyId])).rows[0]?.ambiguous_patrols||0);
    return {status:fresh?'ready':'stale',activated_at:runtime.activated_at,checked_at:runtime.last_success_at,stale_after_seconds:STALE_MS/1000,ambiguous_patrols:ambiguous,coverage:{status:ambiguous?'limited':'no_known_ambiguity',ambiguous_patrols:ambiguous,checked_at:runtime.last_success_at},rules:RULES,guards:rows.rows};
   });}catch{return {status:'unavailable',rules:RULES};}
