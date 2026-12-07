@@ -20,11 +20,29 @@ test('complete production schema: migration, runtime, reassignment, missing owne
  const catalog=async()=>({triggers:await q(`SELECT c.relname AS table_name,t.tgname,pg_get_triggerdef(t.oid) AS definition FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND NOT t.tgisinternal AND t.tgname NOT LIKE 'guard_ops_%' ORDER BY c.relname,t.tgname`),columns:await q(`SELECT table_name,column_name,data_type,udt_name,is_nullable,column_default,character_maximum_length,numeric_precision,numeric_scale FROM information_schema.columns WHERE table_schema='public' AND table_name=ANY($1) ORDER BY table_name,ordinal_position`,[sourceTables]),constraints:await q(`SELECT c.relname AS table_name,k.conname,pg_get_constraintdef(k.oid) AS definition FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=ANY($1) ORDER BY c.relname,k.conname`,[sourceTables]),indexes:await q(`SELECT tablename,indexname,indexdef FROM pg_indexes WHERE schemaname='public' AND tablename=ANY($1) AND indexname NOT LIKE 'guard_ops_%' ORDER BY tablename,indexname`,[sourceTables]),functions:await q(`SELECT p.oid::regprocedure::text AS signature,pg_get_functiondef(p.oid) AS definition FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.proname NOT LIKE 'guard_ops_%' ORDER BY signature`)});
  try{
  await pool.query('DROP SCHEMA public CASCADE');await pool.query(fixture);await pool.query("SET search_path=public;SET check_function_bodies=on;SET timezone='UTC'");
- const before=await catalog();assert.equal(before.columns.filter(c=>c.table_name==='guards'&&c.column_name==='company_id').length,0);assert.equal(before.columns.find(c=>c.table_name==='patrol_schedules'&&c.column_name==='created_at').data_type,'timestamp without time zone');
+ const before=await catalog();
+  const assertSourceCatalog=async()=>{
+   const actual=await catalog();
+   // Exact additions from the requirement-history migration; preserve every existing contract.
+   const expectedTriggers=['site_analytics_guard_requirement_insert_delete','site_analytics_guard_requirement_update','site_analytics_site_requirement_insert','site_analytics_site_requirement_update','site_analytics_requirement_immutable'].sort();
+   const expectedFunctions=['site_analytics_record_requirement(integer)','site_analytics_site_requirement_change()','site_analytics_guard_requirement_change()','site_analytics_requirement_immutable()'].sort();
+   const newTriggers=actual.triggers.filter(r=>expectedTriggers.includes(r.tgname));
+   const newFunctions=actual.functions.filter(r=>expectedFunctions.includes(r.signature));
+   assert.deepEqual(newTriggers.map(r=>r.tgname).sort(),expectedTriggers);
+   assert.deepEqual(newFunctions.map(r=>r.signature).sort(),expectedFunctions);
+   assert.deepEqual(newTriggers.map(r=>r.table_name+':'+r.tgname).sort(),['guards:site_analytics_guard_requirement_insert_delete','guards:site_analytics_guard_requirement_update','sites:site_analytics_site_requirement_insert','sites:site_analytics_site_requirement_update','site_analytics_requirement_history:site_analytics_requirement_immutable'].sort());
+   assert.deepEqual({...actual,triggers:actual.triggers.filter(r=>!expectedTriggers.includes(r.tgname)),functions:actual.functions.filter(r=>!expectedFunctions.includes(r.signature))},before);
+  };assert.equal(before.columns.filter(c=>c.table_name==='guards'&&c.column_name==='company_id').length,0);assert.equal(before.columns.find(c=>c.table_name==='patrol_schedules'&&c.column_name==='created_at').data_type,'timestamp without time zone');
  await t.test('entire approved migration runner succeeds on exact schema, all existing source contracts remain unchanged',async()=>{
-  const prior=[...fs.readFileSync(path.join(root,'database/run-migrations.js'),'utf8').matchAll(/"(2026-[^"]+\.sql)"/g)].map(m=>m[1]).slice(0,-1);for(const n of prior)await pool.query('INSERT INTO schema_migrations(name) VALUES($1)',[n]);
-  await runMigrations(pool);assert.equal(await count('SELECT count(*)::int AS n FROM schema_migrations'),20);await runMigrations(pool);assert.equal(await count('SELECT count(*)::int AS n FROM schema_migrations'),20);
-  assert.deepEqual(await catalog(),before);assert.equal(await count("SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema='public' AND table_name LIKE 'guard_operational_%'"),10);
+  const migrations=[...fs.readFileSync(path.join(root,'database/run-migrations.js'),'utf8').matchAll(/"(2026-[^"]+\.sql)"/g)].map(m=>m[1]);
+  const guardMigration=migrations.indexOf('2026-12-05-guard-operational-intelligence.sql');
+  assert.ok(guardMigration>=0);assert.ok(migrations.indexOf('2026-12-07-site-analytics-requirements.sql')>guardMigration);
+  // The schema-only fixture predates Guard Intelligence. Never mark that or subsequent migrations applied without running them.
+  for(const n of migrations.slice(0,guardMigration))await pool.query('INSERT INTO schema_migrations(name) VALUES($1)',[n]);
+  const applied=async()=>await q('SELECT name,applied_at FROM schema_migrations ORDER BY name');
+  await runMigrations(pool);const first=await applied();assert.deepEqual(first.map(r=>r.name),[...migrations].sort());
+  await runMigrations(pool);assert.deepEqual(await applied(),first);
+  await assertSourceCatalog();assert.equal(await count("SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema='public' AND table_name LIKE 'guard_operational_%'"),10);
   assert.equal(await count("SELECT count(*)::int AS n FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relname LIKE 'guard_ops_%' AND NOT i.indisvalid"),0);
  });
  await pool.query(`INSERT INTO companies(id,name,site_prefix,timezone) VALUES(1,'Synthetic tenant A','SYN','Europe/Athens'),(2,'Synthetic tenant B','TWO','Europe/Athens');
@@ -100,7 +118,7 @@ test('complete production schema: migration, runtime, reassignment, missing owne
   await pool.query("UPDATE sites SET name=NULL WHERE id=2;INSERT INTO patrol_schedules(id,site_id,patrol_point_id,schedule_type,start_time,interval_hours,created_at) VALUES(3,1,1,'recurring','00:00',1,NULL)");
   const id=(await q("INSERT INTO incidents(company_id,site_id,guard_ref,status) VALUES(2,2,2,'active') RETURNING id"))[0].id;await settle();assert.equal((await q('SELECT site_name FROM guard_operational_history WHERE incident_id=$1',[id]))[0].site_name,'Unknown Site');assert.equal((await q('SELECT next_due_at FROM guard_operational_discovery_jobs WHERE schedule_id=3'))[0].next_due_at,null);assert.equal(await count('SELECT count(*)::int AS n FROM guard_operational_occurrences WHERE schedule_id=3'),0);await pool.query("UPDATE sites SET name='Other tenant post' WHERE id=2");
  });
- assert.ok(RULES.filter(r=>['HEARTBEAT_LOSS','GPS_STALE'].includes(r.code)).every(r=>!r.enabled));assert.deepEqual(await catalog(),before);assert.deepEqual(errors,[]);
+ assert.ok(RULES.filter(r=>['HEARTBEAT_LOSS','GPS_STALE'].includes(r.code)).every(r=>!r.enabled));await assertSourceCatalog();assert.deepEqual(errors,[]);
  console.log('PRODUCTION_SCHEMA_COMPATIBILITY_EVIDENCE',JSON.stringify({fixtureSha256:crypto.createHash('sha256').update(fixture).digest('hex'),sourceTables:sourceTables.length,allSourceColumns:before.columns.length,allSourceConstraints:before.constraints.length,existingSourceIndexes:before.indexes.length,existingFunctions:before.functions.length,existingTriggers:before.triggers.length,entireSchemaRestored:true,fullMigrationRunner:true,idempotentRunner:true,runtimeAllSourcePaths:true,guardCompanyColumnAbsent:true,originalContractsUnchanged:true,reassignment:true,missingOwnership:true,concurrentAssignment:true,historyPreserved:true,tenantIsolation:true,heartbeatGpsDisabled:true}));
  }finally{if(server)await new Promise(r=>server.close(r));await pool.end();for(let attempt=0;attempt<40;attempt++){const n=(await admin.query('SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname=$1',[db])).rows[0].n;if(n===0)break;if(attempt===39)throw Error('ISOLATED_CONNECTION_CLEANUP_DEADLINE');await new Promise(r=>setTimeout(r,50));}await admin.query('DROP DATABASE '+db);await admin.end();}
 });
