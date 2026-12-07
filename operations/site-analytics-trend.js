@@ -1,0 +1,139 @@
+const { readOnly } = require("./guard-operational");
+const { analyticsRoute, analyticsError } = require("./site-analytics-access");
+
+async function loadSiteAnalyticsTrend(pool, companyId, siteId, days) {
+  const result = await readOnly(pool, client =>
+      client.query(`
+          WITH selected_site AS (
+              SELECT
+                  s.id,
+                  s.name,
+                  s.company_id,
+                  COALESCE(
+                      NULLIF(c.timezone, ''),
+                      'Europe/Athens'
+                  ) AS tz
+              FROM sites s
+              JOIN companies c ON c.id = s.company_id
+              WHERE s.company_id = $1
+                AND s.id = $2
+                AND s.status = 'active'
+          ),
+          bounds AS (
+              SELECT *,
+                  (NOW() AT TIME ZONE tz)::date AS today
+              FROM selected_site
+          ),
+          daily AS (
+              SELECT
+                  (h.started_at AT TIME ZONE b.tz)::date AS day,
+                  COUNT(*) FILTER (
+                      WHERE h.severity = 'critical'
+                  )::int AS critical,
+                  COUNT(*) FILTER (
+                      WHERE h.severity = 'attention'
+                  )::int AS attention,
+                  COUNT(*) FILTER (
+                      WHERE h.reason_code = 'DUTY_SESSION'
+                  )::int AS duty_sessions
+              FROM guard_operational_history h
+              JOIN bounds b
+                ON b.id = h.site_id
+               AND b.company_id = h.company_id
+              WHERE h.started_at >=
+                  ((b.today - ($3::int - 1))::timestamp
+                  AT TIME ZONE b.tz)
+                AND h.started_at <= NOW()
+                AND (
+                    h.ended_at IS NOT NULL
+                    OR guard_ops_owner_valid(
+                        h.company_id,
+                        h.guard_id,
+                        h.site_id,
+                        h.session_id,
+                        h.source_type,
+                        h.incident_id
+                    )
+                )
+              GROUP BY 1
+          )
+          SELECT
+              b.id AS site_id,
+              b.name AS site_name,
+              b.tz AS timezone,
+              TO_CHAR(d.day, 'YYYY-MM-DD') AS date,
+              CASE
+                  WHEN r.activated_at IS NULL
+                    OR d.day::date <
+                       (r.activated_at AT TIME ZONE b.tz)::date
+                  THEN NULL
+                  ELSE COALESCE(a.critical, 0)
+              END AS critical,
+              CASE
+                  WHEN r.activated_at IS NULL
+                    OR d.day::date <
+                       (r.activated_at AT TIME ZONE b.tz)::date
+                  THEN NULL
+                  ELSE COALESCE(a.attention, 0)
+              END AS attention,
+              CASE
+                  WHEN r.activated_at IS NULL
+                    OR d.day::date <
+                       (r.activated_at AT TIME ZONE b.tz)::date
+                  THEN NULL
+                  ELSE COALESCE(a.duty_sessions, 0)
+              END AS duty_sessions,
+              CASE
+                  WHEN r.activated_at IS NULL
+                    OR d.day::date <
+                       (r.activated_at AT TIME ZONE b.tz)::date
+                  THEN 'unavailable'
+                  WHEN d.day::date = b.today
+                    OR d.day::date =
+                       (r.activated_at AT TIME ZONE b.tz)::date
+                  THEN 'partial_day'
+                  ELSE 'recorded_history'
+              END AS data_status
+          FROM bounds b
+          CROSS JOIN LATERAL generate_series(
+              (b.today - ($3::int - 1))::timestamp,
+              b.today::timestamp,
+              INTERVAL '1 day'
+          ) AS d(day)
+          LEFT JOIN daily a ON a.day = d.day::date
+          LEFT JOIN guard_operational_runtime r
+            ON r.singleton = true
+          ORDER BY d.day
+      `, [companyId, siteId, days])
+  );
+
+  if (!result.rows.length) {
+      throw analyticsError(404, "SITE_NOT_FOUND");
+  }
+
+  const first = result.rows[0];
+
+  return {
+      status: "ok",
+      site_id: first.site_id,
+      site_name: first.site_name,
+      timezone: first.timezone,
+      days,
+      updated_at: new Date().toISOString(),
+      metric_basis: "recorded_assessment_starts",
+      completeness: "not_guaranteed",
+      points: result.rows.map(row => ({
+          date: row.date,
+          critical: row.critical,
+          attention: row.attention,
+          duty_sessions: row.duty_sessions,
+          data_status: row.data_status
+      }))
+  };
+}
+
+function registerSiteAnalyticsTrendRoutes({app, pool, requireAuth}) {
+  app.get("/analytics/sites/:siteId/trend", requireAuth, analyticsRoute(pool, loadSiteAnalyticsTrend, false));
+}
+
+module.exports = { registerSiteAnalyticsTrendRoutes, loadSiteAnalyticsTrend };

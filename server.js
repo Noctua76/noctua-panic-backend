@@ -2838,6 +2838,31 @@ app.use(createTenantContextRouter({ pool, requireAuth }));
 
 registerGuardOperationalRoutes({app,pool,requireAuth,service:guardOperationalService});
 
+const { registerSiteAnalyticsRoutes } = require("./operations/site-analytics");
+
+registerSiteAnalyticsRoutes({ app, pool, requireAuth });
+
+const { registerSiteAnalyticsTrendRoutes } = require("./operations/site-analytics-trend");
+registerSiteAnalyticsTrendRoutes({ app, pool, requireAuth });
+
+const { registerSiteAnalyticsPunctualityRoutes } = require("./operations/site-analytics-punctuality");
+registerSiteAnalyticsPunctualityRoutes({ app, pool, requireAuth });
+
+const { registerSiteAnalyticsCoverageRoutes } = require("./operations/site-analytics-coverage");
+registerSiteAnalyticsCoverageRoutes({ app, pool, requireAuth });
+
+const { registerSiteAnalyticsPatrolRoutes } = require("./operations/site-analytics-patrols");
+registerSiteAnalyticsPatrolRoutes({ app, pool, requireAuth });
+
+const { registerSiteAnalyticsIncidentRoutes } = require("./operations/site-analytics-incidents");
+registerSiteAnalyticsIncidentRoutes({ app, pool, requireAuth });
+
+const { registerSiteAnalyticsWorkloadRoutes } = require("./operations/site-analytics-workload");
+registerSiteAnalyticsWorkloadRoutes({ app, pool, requireAuth });
+
+const { registerSiteAnalyticsReportRoutes } = require("./reports/site-analytics-report");
+registerSiteAnalyticsReportRoutes({ app, pool, requireAuth });
+
 app.get("/auth/context", requireAuth, async (req, res) => {
   return res.json({
     status: "ok",
