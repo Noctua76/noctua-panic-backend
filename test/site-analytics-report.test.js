@@ -23,5 +23,5 @@ test('PDF escapes site/date values, retains unavailable periods and does not inv
  const points=Array.from({length:7},(_,i)=>({date:`2026-12-0${i+1}`,critical:i===0?0:1,attention:null,duty_sessions:0,data_status:i===0?'unavailable':'recorded_history'}));
  points[0].date='<script>alert(1)</script>';
  const html=reportHtml({companyId:7,site:{site_name:'<img src=x>',site_code:'A-001'},days:7,overviewAt:'2026-12-07T00:00:00Z',generatedAt:'2026-12-07T00:00:00Z',data:{trend:{points,timezone:'Europe/Athens'},coverage:{current_duty_status:'unknown',guards_on_duty:99},punctuality:{},incidents:{},workload:{fatigue_risk:99},patrols:{patrols:{}}}});
- assert.ok(html.includes('&lt;img src=x&gt;'));assert.ok(!html.includes('<script>'));assert.ok(html.includes('No Data'));assert.ok(html.includes('Fatigue risk</th><td>No Data'));assert.ok(html.includes('Verified on-duty guards</th><td>No Data'));assert.ok(html.includes('not an atomic snapshot'));assert.ok(html.includes('Content-Security-Policy'));
+ assert.ok(html.includes('&lt;img src=x&gt;'));assert.ok(!html.includes('<script>'));assert.ok(html.includes('No Data'));assert.ok(html.includes('Staffing Adequacy</th><td>No Data'));assert.ok(html.includes('Guard Performance Score</th><td>No Data'));assert.ok(html.includes('not an atomic snapshot'));assert.ok(html.includes('Content-Security-Policy'));
 });

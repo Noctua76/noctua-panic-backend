@@ -22,6 +22,7 @@ const MIGRATIONS = [
   "2026-10-02-private-site-sop.sql",
   "2026-11-25-incident-questionnaires.sql",
   "2026-12-05-guard-operational-intelligence.sql",
+  "2026-12-07-site-analytics-requirements.sql",
 ];
 
 async function runMigrations(pool) {

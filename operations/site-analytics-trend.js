@@ -1,4 +1,5 @@
 const { readOnly } = require("./guard-operational");
+const { INCIDENT_DATE } = require("./site-analytics-incidents");
 const { analyticsRoute, analyticsError } = require("./site-analytics-access");
 
 async function loadSiteAnalyticsTrend(pool, companyId, siteId, days) {
@@ -57,11 +58,20 @@ async function loadSiteAnalyticsTrend(pool, companyId, siteId, days) {
                 )
               GROUP BY 1
           )
+          , panic_daily AS (
+              SELECT ${INCIDENT_DATE("i","b.tz")} AS day,COUNT(*)::int AS total
+              FROM incidents i JOIN bounds b ON b.id=i.site_id AND b.company_id=i.company_id
+              WHERE i.trigger_time >= (b.today-($3::int+1))::timestamp
+                AND (guard_ops_source_time('incident','trigger_time',to_jsonb(i)->>'trigger_time',i.id::text) IS NULL
+                 OR guard_ops_source_time('incident','trigger_time',to_jsonb(i)->>'trigger_time',i.id::text)<=NOW())
+              GROUP BY 1
+          )
           SELECT
               b.id AS site_id,
               b.name AS site_name,
               b.tz AS timezone,
               TO_CHAR(d.day, 'YYYY-MM-DD') AS date,
+              COALESCE(panic.total,0) AS panic_incidents,
               CASE
                   WHEN r.activated_at IS NULL
                     OR d.day::date <
@@ -101,6 +111,7 @@ async function loadSiteAnalyticsTrend(pool, companyId, siteId, days) {
               INTERVAL '1 day'
           ) AS d(day)
           LEFT JOIN daily a ON a.day = d.day::date
+          LEFT JOIN panic_daily panic ON panic.day=d.day::date
           LEFT JOIN guard_operational_runtime r
             ON r.singleton = true
           ORDER BY d.day
@@ -124,6 +135,7 @@ async function loadSiteAnalyticsTrend(pool, companyId, siteId, days) {
       completeness: "not_guaranteed",
       points: result.rows.map(row => ({
           date: row.date,
+          panic_incidents: row.panic_incidents,
           critical: row.critical,
           attention: row.attention,
           duty_sessions: row.duty_sessions,
