@@ -87,6 +87,9 @@ test(
                 )
             );
 
+            await pool.query(fs.readFileSync(path.join(__dirname,
+                "../database/2026-12-07-site-analytics-requirements.sql"),"utf8"));
+
             await pool.query(`
                 INSERT INTO companies
                     (id, name, site_prefix, timezone)
@@ -144,6 +147,10 @@ test(
                     NOW(), NOW(), 'session_ended'
                 FROM guard_sessions WHERE id = 1;
 
+                INSERT INTO scheduled_shifts
+                    (site_id,scheduled_start,scheduled_end,shift_label)
+                SELECT 1, d+interval '8 hours',d+interval '16 hours','08:00–16:00'
+                FROM (SELECT date_trunc('day',NOW() AT TIME ZONE 'Europe/Athens')-interval '1 day' AS d) q;
                 INSERT INTO incidents
                     (id, company_id, site_id, guard_ref,
                      guard_session_id, status, trigger_time)
@@ -151,7 +158,8 @@ test(
                     (1, 1, 1, 1, 1, 'active',
                      NOW() AT TIME ZONE 'Europe/Athens'),
                     (2, 2, 2, 2, NULL, 'active',
-                     NOW() AT TIME ZONE 'Europe/Athens');
+                     NOW() AT TIME ZONE 'Europe/Athens'),
+                    (3, 1, 1, 1, NULL, 'resolved', NOW()-interval '2 days');
 
                 INSERT INTO guard_operational_history
                     (company_id, guard_id, site_id, session_id,
@@ -195,6 +203,7 @@ test(
             assert.equal(overview.sites[0].site_id, 1);
             assert.equal(overview.sites[0].assigned_guards, 1);
             assert.equal(overview.sites[0].active_incidents, 1);
+            assert.equal(overview.sites[0].total_incidents, 2);
 
             const data = {};
 
@@ -247,6 +256,9 @@ test(
                 data.coverage.verified_coverage_percent, 93.8
             );
 
+            assert.equal(data.coverage.recorded_required_minutes,480);
+            assert.equal(data.coverage.verified_required_covered_minutes,450);
+            assert.equal(data.coverage.required_schedule_complete,false);
             assert.equal(data.punctuality.late, 1);
 
             assert.equal(
@@ -267,7 +279,7 @@ test(
             );
 
             assert.equal(
-                data.incidents.recorded_incidents, 1
+                data.incidents.recorded_incidents, 2
             );
 
             assert.equal(

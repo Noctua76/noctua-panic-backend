@@ -12,7 +12,11 @@ function analyticsScope(req, overview = false) {
       !(Array.isArray(auth.permissions) && auth.permissions.includes("analytics.view"))) {
     throw analyticsError(403, "PERMISSION_DENIED");
   }
-  if (overview) return { companyId };
+  if (overview) {
+    const rawDays = req.query?.days ?? "30";
+    if (typeof rawDays !== "string" || !["7", "30", "90"].includes(rawDays)) throw analyticsError(400, "INVALID_ANALYTICS_FILTER");
+    return { companyId, days: Number(rawDays) };
+  }
   const rawSite = req.params.siteId;
   const rawDays = req.query.days ?? "30";
   const siteId = Number(rawSite), days = Number(rawDays);

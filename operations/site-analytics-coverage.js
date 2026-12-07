@@ -1,3 +1,4 @@
+const { historicalCoverage, requirementEvidence, staffingQuality, assess } = require("./site-analytics-performance");
 const { readOnly, STALE_MS } = require("./guard-operational");
 
 const {
@@ -42,7 +43,8 @@ async function loadSiteAnalyticsCoverage(pool, companyId, siteId, days) {
       const selected = await client.query(`
           SELECT
               s.id,
-              s.name,
+              s.name, s.coverage_type, s.shift_rules,
+              (SELECT COUNT(*)::int FROM guards g WHERE g.site_id=s.id AND g.active=true AND g.access_mode='standard') AS assigned_guards,
               COALESCE(
                   NULLIF(c.timezone, ''),
                   'Europe/Athens'
@@ -69,6 +71,7 @@ async function loadSiteAnalyticsCoverage(pool, companyId, siteId, days) {
 
       const runtime = await client.query(`
           SELECT
+              activated_at,
               last_success_at,
               last_failure_at,
               work_backlog,
@@ -132,11 +135,55 @@ async function loadSiteAnalyticsCoverage(pool, companyId, siteId, days) {
           site.period_end
       ]);
 
+      // Dated recorded requirements, never reconstructed from current shift_rules.
+      const schedules = await client.query(`
+        SELECT guard_ops_time_decode(ss.scheduled_start::text,'Europe/Athens',true) AS start_at,
+               guard_ops_time_decode(ss.scheduled_end::text,'Europe/Athens',true) AS end_at,
+               TO_CHAR(ss.scheduled_start,'YYYY-MM-DD"T"HH24:MI:SS') AS local_start,
+               TO_CHAR(ss.scheduled_end,'YYYY-MM-DD"T"HH24:MI:SS') AS local_end
+        FROM scheduled_shifts ss JOIN sites owner ON owner.id=ss.site_id
+        WHERE owner.company_id=$1 AND owner.id=$2
+          AND ss.scheduled_end > ($3::timestamptz AT TIME ZONE 'Europe/Athens')
+          AND ss.scheduled_start < ($4::timestamptz AT TIME ZONE 'Europe/Athens')
+          AND NOT EXISTS (SELECT 1 FROM guard_operational_source_events e
+            WHERE e.source_type='site' AND e.payload->>'id'=owner.id::text
+              AND e.captured_at>=guard_ops_time_decode(ss.scheduled_start::text,'Europe/Athens',true))
+        ORDER BY ss.scheduled_start,ss.id LIMIT 2001
+      `,[companyId,siteId,site.period_start,site.period_end]);
+      const observed = await client.query(`
+        SELECT h.session_id,h.guard_id,h.source_started_at,h.source_ended_at,h.source_end_basis,h.resolution_reason
+        FROM guard_operational_history h
+        WHERE h.company_id=$1 AND h.site_id=$2 AND h.source_type='session' AND h.reason_code='DUTY_SESSION'
+          AND h.session_id IS NOT NULL
+          AND (h.source_started_at IS NULL OR h.source_started_at<$4::timestamptz)
+          AND (h.source_ended_at IS NULL OR h.source_ended_at>$3::timestamptz)
+        ORDER BY h.id LIMIT 5001
+      `,[companyId,siteId,site.period_start,site.period_end]);
+      const historyEvidence = await client.query(`
+        WITH prior AS (
+          SELECT * FROM site_analytics_requirement_history
+          WHERE company_id=$1 AND site_id=$2 AND observed_at<=$3::timestamptz
+          ORDER BY observed_at DESC,id DESC LIMIT 1
+        )
+        SELECT * FROM (SELECT * FROM prior UNION ALL
+          SELECT * FROM site_analytics_requirement_history WHERE company_id=$1 AND site_id=$2
+            AND observed_at>$3::timestamptz AND observed_at<=$4::timestamptz
+        ) evidence ORDER BY observed_at,id LIMIT 2001
+      `,[companyId,siteId,site.period_start,site.period_end]);
+      const eligibility=await client.query(`
+        SELECT TO_CHAR($2::timestamptz AT TIME ZONE 'Europe/Athens','YYYY-MM-DD"T"HH24:MI:SS') AS local_start,
+               TO_CHAR($3::timestamptz AT TIME ZONE 'Europe/Athens','YYYY-MM-DD"T"HH24:MI:SS') AS local_end,
+               EXISTS (SELECT 1 FROM company_inactive_intervals WHERE company_id=$1 AND started_at<$3::timestamptz
+                 AND (ended_at IS NULL OR ended_at>$2::timestamptz)) AS inactive,
+               EXISTS (SELECT 1 FROM guard_operational_source_events WHERE source_type='site' AND payload->>'id'=$4::text AND captured_at>=$2::timestamptz) AS moved
+      `,[companyId,site.period_start,site.period_end,siteId]);
+      if(schedules.rows.length>2000||observed.rows.length>5000||historyEvidence.rows.length>2000)throw analyticsError(413,"ANALYTICS_RANGE_TOO_LARGE");
       return {
           site,
           runtime: runtime.rows[0],
           onDuty: currentDuty.rows[0].total,
-          sessions: history.rows
+          sessions: history.rows,
+          schedules: schedules.rows, observed: observed.rows, requirements:historyEvidence.rows, eligibility:eligibility.rows[0]
       };
   }, true);
 
@@ -239,6 +286,14 @@ async function loadSiteAnalyticsCoverage(pool, companyId, siteId, days) {
       site_name: data.site.name,
       timezone: data.site.timezone,
       days,
+      ...historicalCoverage({schedules:data.schedules,sessions:data.observed,periodStart:data.site.period_start,periodEnd:data.site.period_end}),
+      ...requirementEvidence({history:data.requirements,schedules:data.schedules,
+        localStart:data.eligibility.local_start,localEnd:data.eligibility.local_end,
+        timezone:data.site.timezone,periodStart:data.site.period_start,periodEnd:data.site.period_end,
+        inactive:data.eligibility.inactive||data.eligibility.moved}),
+      current_staffing_design: staffingQuality(data.site),
+      history_covers_selected_period: fresh && runtime?.activated_at != null &&
+        new Date(runtime.activated_at).getTime()<=periodStart,
       current_duty_status: fresh ? "fresh" : "unknown",
       guards_on_duty: fresh ? data.onDuty : null,
       verified_sessions: verifiedSessions,
@@ -267,6 +322,14 @@ async function loadSiteAnalyticsCoverage(pool, companyId, siteId, days) {
 
 function registerSiteAnalyticsCoverageRoutes({app, pool, requireAuth}) {
   app.get("/analytics/sites/:siteId/coverage", requireAuth, analyticsRoute(pool, loadSiteAnalyticsCoverage, false));
+  app.get("/analytics/sites/:siteId/assessment", requireAuth, analyticsRoute(pool, async (pool,companyId,siteId,days)=>{
+    const coverage=await loadSiteAnalyticsCoverage(pool,companyId,siteId,days);
+    const punctuality=await require("./site-analytics-punctuality").loadSiteAnalyticsPunctuality(pool,companyId,siteId,days);
+    const patrols=await require("./site-analytics-patrols").loadSiteAnalyticsPatrols(pool,companyId,siteId,days);
+    const incidents=await require("./site-analytics-incidents").loadSiteAnalyticsIncidents(pool,companyId,siteId,days);
+    if([punctuality,patrols,incidents].some(x=>x.site_name!==coverage.site_name||x.timezone!==coverage.timezone))throw analyticsError(503,"ANALYTICS_SCOPE_CHANGED");
+    return {status:"ok",site_id:siteId,days,timezone:coverage.timezone,...assess({coverage,punctuality,patrols,incidents}),updated_at:new Date().toISOString()};
+  },false));
 }
 
 module.exports = { registerSiteAnalyticsCoverageRoutes,

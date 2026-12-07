@@ -62,6 +62,7 @@ async function loadSiteAnalyticsPunctuality(pool, companyId, siteId, days) {
           )
           SELECT
               h.session_id,
+              h.guard_id,
               h.site_id,
               h.source_started_at,
               h.source_ended_at,
@@ -94,9 +95,25 @@ async function loadSiteAnalyticsPunctuality(pool, companyId, siteId, days) {
   };
 
   let lateSeconds = 0;
+  let continuationCandidates = 0;
+  const assessed = data.rows.map(row=>({row,shift:shiftPunctuality(row)}));
 
-  for (const row of data.rows) {
-      const shift = shiftPunctuality(row);
+  for (const {row,shift} of assessed) {
+      // A same-guard re-login following the previous scheduled shift is not
+      // evidence that the incoming guard arrived late.
+      const actual = Date.parse(shift.actual_start);
+      const boundary = Date.parse(shift.scheduled_start);
+      if (Number.isFinite(actual) && Number.isFinite(boundary) &&
+          assessed.some(({row:prior,shift:previous}) =>
+            prior.session_id!==row.session_id && prior.guard_id===row.guard_id &&
+            Date.parse(previous.scheduled_end)===boundary &&
+            Date.parse(previous.actual_start)<boundary &&
+            Date.parse(previous.actual_end)>=boundary &&
+            Date.parse(previous.actual_end)<=actual &&
+            actual-Date.parse(previous.actual_end)<=15*60000)) {
+        continuationCandidates++;
+        continue;
+      }
 
       if (
           !Object.prototype.hasOwnProperty.call(
@@ -135,6 +152,7 @@ async function loadSiteAnalyticsPunctuality(pool, companyId, siteId, days) {
       total_recorded_sessions: data.rows.length,
       known_schedule_sessions: known,
       ...counts,
+      continuation_candidates: continuationCandidates,
       tolerance_minutes: SHIFT_LOGIN_GRACE_MINUTES,
       punctuality_percent: known > 0
           ? Math.round(punctual / known * 1000) / 10
