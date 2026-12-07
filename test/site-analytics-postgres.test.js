@@ -155,11 +155,12 @@ test(
                     (id, company_id, site_id, guard_ref,
                      guard_session_id, status, trigger_time)
                 VALUES
-                    (1, 1, 1, 1, 1, 'active',
-                     NOW() AT TIME ZONE 'Europe/Athens'),
-                    (2, 2, 2, 2, NULL, 'active',
-                     NOW() AT TIME ZONE 'Europe/Athens'),
-                    (3, 1, 1, 1, NULL, 'resolved', NOW()-interval '2 days');
+                    (1, 1, 1, 1, 1, 'active', NOW()-interval '1 minute'),
+                    (2, 2, 2, 2, NULL, 'active', NOW()-interval '1 minute'),
+                    (3, 1, 1, 1, NULL, 'resolved', NOW()-interval '2 days'),
+                    (4, 1, 1, 1, NULL, 'resolved', NOW()+interval '1 hour');
+                -- The incident writer uses instants interpreted in the database session's UTC zone.
+                -- Row 4 deliberately tests exclusion of a known future instant.
 
                 INSERT INTO guard_operational_history
                     (company_id, guard_id, site_id, session_id,
@@ -204,6 +205,12 @@ test(
             assert.equal(overview.sites[0].assigned_guards, 1);
             assert.equal(overview.sites[0].active_incidents, 1);
             assert.equal(overview.sites[0].total_incidents, 2);
+            const { rows: receiptCheck } = await pool.query(`
+                SELECT id, guard_ops_source_time('incident','trigger_time',
+                    to_jsonb(i)->>'trigger_time',id::text) <= NOW() AS occurred
+                FROM incidents i WHERE id IN (1,4) ORDER BY id
+            `);
+            assert.deepEqual(receiptCheck.map(r=>r.occurred),[true,false]);
 
             const data = {};
 
