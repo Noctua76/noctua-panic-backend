@@ -158,25 +158,51 @@ function assess({coverage:c,punctuality:p,patrols:t,incidents:i,workload:w}){
  const incidentNA=i?.recorded_incidents===0&&i?.unknown_trigger_time===0;
  const handover=c?.observed_handover_samples>=5&&Number.isFinite(c.observed_handover_percent)?c.observed_handover_percent:null;
  const staffing=Number.isFinite(c?.historical_staffing_quality)?c.historical_staffing_quality:null;
- const siteScore=coverageRate!==null&&handover!==null&&patrolRate!==null&&staffing!==null&&(hasResponse||incidentNA)
-   ? Math.round((.25*coverageRate+.15*handover+.25*patrolRate+.2*staffing+(hasResponse?.15*response:0))/(hasResponse?1:.85)):null;
+ // Expose the exact five inputs to the existing weighted site score.
+ // Missing evidence is never converted into a numerical score or a green bar.
+ const components=[
+  {key:"shift_coverage",label:"Shift Coverage",value:coverageRate,weight:25},
+  {key:"shift_handover",label:"Shift Handover",value:handover,weight:15},
+  {key:"patrol_performance",label:"Patrol Performance",value:patrolRate,weight:25},
+  {key:"staffing_quality",label:"Staffing Quality",value:staffing,weight:20},
+  {key:"incident_management",label:"Incident Management",value:hasResponse?response:null,weight:15,not_applicable:incidentNA}
+ ].map(component=>({...component,status:component.not_applicable?"not_applicable":component.value===null?"insufficient_data":"recorded",
+  reason:component.not_applicable?"No recorded incidents":component.value===null?({
+   shift_coverage:"Complete historical coverage evidence is missing",
+   shift_handover:"At least five observed handovers are required",
+   patrol_performance:"At least five known final patrol outcomes and no unknown outcomes are required",
+   staffing_quality:"Dated staffing and shift settings are incomplete",
+   incident_management:"Incident timing evidence is incomplete"
+  })[component.key]:null}));
+ const applicable=components.filter(component=>!component.not_applicable);
+ const siteScore=applicable.every(component=>Number.isFinite(component.value))
+  ? Math.round(applicable.reduce((n,component)=>n+component.weight*component.value,0)/applicable.reduce((n,component)=>n+component.weight,0)):null;
  const evidence=[];
- if(i?.recorded_incidents>0)evidence.push("recorded_incidents");
- if(c?.observed_late_replacements>0)evidence.push("late_replacements");
- if(c?.observed_continuations>0)evidence.push("extended_shifts");
- if(p?.late>0)evidence.push("late_sessions");
+ const priorities=[];
+ const add=(code,label,observed)=>{evidence.push(code);priorities.push({code,label,observed});};
+ const recorded=Number.isFinite(i?.recorded_incidents)?i.recorded_incidents:null;
+ const high=Number.isFinite(i?.high_priority_incidents)?i.high_priority_incidents:null;
+ if(recorded>0)evidence.push("recorded_incidents");
+ if(c?.observed_late_replacements>0)add("late_replacements","Shift handover",c.observed_late_replacements);
+ if(c?.observed_continuations>0)add("extended_shifts","Possible shift extensions",c.observed_continuations);
+ if(p?.late>0)add("late_sessions","Shift punctuality",p.late);
+ // Unverified time is a data-quality concern, not proof of absence.
  if(c?.required_schedule_complete===true&&c?.unverified_required_minutes>0)evidence.push("unverified_coverage");
- if(staffing!==null&&staffing<100)evidence.push("staffing_quality_below_reference");
- if(groups.some(g=>g.missed>0))evidence.push("missed_patrols");
- // No validated weights, historical roster, or attribution evidence yet.
- // A risk review is a triage signal, not a risk grade or a guard penalty.
- const review=evidence.includes("recorded_incidents")&&evidence.some(x=>x!=="recorded_incidents");
+ if(staffing!==null&&staffing<100)add("staffing_quality_below_reference","Historical staffing adequacy",staffing);
+ const missed=groups.reduce((n,g)=>n+(g.missed||0),0);
+ if(missed>0)add("missed_patrols","Patrol compliance",missed);
+ const review=recorded>0&&priorities.length>0;
+ const riskLevel=review?"elevated_review":recorded>0||priorities.length>0?"review_recommended":"not_established";
+ const dataPriorities=components.filter(component=>component.status==="insufficient_data").map(component=>({key:component.key,label:component.label,reason:component.reason}));
  return {guard_performance_score:guardScore,site_performance_score:siteScore,shift_coverage_rate:coverageRate,
-  site_risk_level:review?"elevated_review":"not_established",risk_review_required:review,
+  site_risk_level:riskLevel,risk_review_required:review,
+  risk_assessment:{level:riskLevel,recorded_incidents:recorded,high_priority_incidents:high,priorities,data_priorities:dataPriorities,
+    basis:"Recorded incident exposure and observed operational weaknesses; review indicator, not a certified risk rating."},
+  assessment_components:components,
   evidence,observed_punctuality_percent:punctual,observed_handover_percent:handover,observed_on_time_patrol_percent:patrolRate,
   score_status:siteScore===null?"insufficient_validated_evidence":"provisional_recorded_evidence",staffing_adequacy:staffing,
   guard_score_status:guardScore===null?"insufficient_data":"provisional_observed_team",
   incident_response_not_applicable:incidentNA,
-  version:"evidence-v1"};
+  version:"evidence-v2"};
 }
 module.exports={historicalCoverage,requirementEvidence,assess,staffingQuality,merge,length};

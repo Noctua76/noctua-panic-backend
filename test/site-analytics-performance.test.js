@@ -61,3 +61,31 @@ test("24/7 with three guards requires 168 weekly hours and has 71.4% reference c
  assert.equal(custom.staffing_quality_percent,66.7);
  assert.equal(staffingQuality({...config,shift_rules:{shifts:[{start:"08:00",end:"20:00"}]}}).coverage_configuration_consistent,false);
 });
+
+test("summary uses the exact weighted score inputs and never promotes incomplete data",()=>{
+ const coverage={required_schedule_complete:true,history_covers_selected_period:true,recorded_required_coverage_percent:94,historical_unknown_sessions:0,observed_handover_samples:10,observed_handover_percent:72,historical_staffing_quality:95.2,observed_late_replacements:1};
+ const punctuality={punctuality_percent:80,known_schedule_sessions:10,schedule_unknown:0,late:2};
+ const patrols={data_status:"fresh",patrols:{recurring:{known_final_outcomes:20,completed:13,unknown:0,missed:7}}};
+ const incidents={recorded_incidents:5,high_priority_incidents:2,legacy_calendar_date_incidents:0,unknown_trigger_time:0,resolution_percent:60};
+ const r=assess({coverage,punctuality,patrols,incidents});
+ assert.deepEqual(r.assessment_components.map(c=>c.value),[94,72,65,95.2,60]);
+ assert.equal(r.site_performance_score,Math.round(94*.25+72*.15+65*.25+95.2*.2+60*.15));
+ assert.equal(r.risk_assessment.level,"elevated_review");
+ assert.equal(r.risk_assessment.high_priority_incidents,2);
+ assert.ok(r.risk_assessment.priorities.some(x=>x.code==="missed_patrols"));
+ const missing=assess({coverage:{...coverage,required_schedule_complete:false,historical_staffing_quality:null},punctuality,patrols,incidents});
+ assert.equal(missing.site_performance_score,null);
+ assert.equal(missing.assessment_components[0].status,"insufficient_data");
+ assert.equal(missing.assessment_components[3].value,null);
+ const noIncidents=assess({coverage,punctuality,patrols,incidents:{recorded_incidents:0,unknown_trigger_time:0}});
+ assert.equal(noIncidents.assessment_components[4].status,"not_applicable");
+ assert.equal(noIncidents.site_performance_score,Math.round((94*.25+72*.15+65*.25+95.2*.2)/.85));
+ assert.equal(noIncidents.guard_performance_score,r.guard_performance_score);
+});
+test("risk review is separate from scores and unknown coverage is not a confirmed weakness",()=>{
+ const r=assess({coverage:{required_schedule_complete:true,unverified_required_minutes:200},incidents:{recorded_incidents:1,high_priority_incidents:1}});
+ assert.equal(r.site_risk_level,"review_recommended");
+ assert.deepEqual(r.risk_assessment.priorities,[]);
+ assert.equal(r.site_performance_score,null);
+ assert.equal(assess({}).site_risk_level,"not_established");
+});
