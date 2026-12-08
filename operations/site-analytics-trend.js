@@ -25,18 +25,8 @@ async function loadSiteAnalyticsTrend(pool, companyId, siteId, days) {
                   (NOW() AT TIME ZONE tz)::date AS today
               FROM selected_site
           ),
-          daily AS (
-              SELECT
-                  (h.started_at AT TIME ZONE b.tz)::date AS day,
-                  COUNT(*) FILTER (
-                      WHERE h.severity = 'critical'
-                  )::int AS critical,
-                  COUNT(*) FILTER (
-                      WHERE h.severity = 'attention'
-                  )::int AS attention,
-                  COUNT(*) FILTER (
-                      WHERE h.reason_code = 'DUTY_SESSION'
-                  )::int AS duty_sessions
+          assessment_rows AS (
+              SELECT (h.started_at AT TIME ZONE b.tz)::date AS day, h.reason_code, h.severity
               FROM guard_operational_history h
               JOIN bounds b
                 ON b.id = h.site_id
@@ -56,7 +46,17 @@ async function loadSiteAnalyticsTrend(pool, companyId, siteId, days) {
                         h.incident_id
                     )
                 )
-              GROUP BY 1
+          ),
+          daily AS (
+              SELECT day, COUNT(*) FILTER (WHERE severity='critical')::int AS critical,
+                  COUNT(*) FILTER (WHERE severity='attention')::int AS attention,
+                  COUNT(*) FILTER (WHERE reason_code='DUTY_SESSION')::int AS duty_sessions
+              FROM assessment_rows GROUP BY day
+          ),
+          attention_reasons AS (
+              SELECT day, jsonb_object_agg(reason_code,total) AS breakdown
+              FROM (SELECT day, reason_code, COUNT(*)::int AS total FROM assessment_rows
+                    WHERE severity='attention' GROUP BY day, reason_code) counts GROUP BY day
           )
           , panic_daily AS (
               SELECT ${INCIDENT_DATE("i","b.tz")} AS day,COUNT(*)::int AS total
@@ -72,6 +72,8 @@ async function loadSiteAnalyticsTrend(pool, companyId, siteId, days) {
               b.tz AS timezone,
               TO_CHAR(d.day, 'YYYY-MM-DD') AS date,
               COALESCE(panic.total,0) AS panic_incidents,
+              CASE WHEN r.activated_at IS NULL OR d.day::date < (r.activated_at AT TIME ZONE b.tz)::date
+                THEN NULL ELSE COALESCE(ar.breakdown,'{}'::jsonb) END AS attention_breakdown,
               CASE
                   WHEN r.activated_at IS NULL
                     OR d.day::date <
@@ -111,6 +113,7 @@ async function loadSiteAnalyticsTrend(pool, companyId, siteId, days) {
               INTERVAL '1 day'
           ) AS d(day)
           LEFT JOIN daily a ON a.day = d.day::date
+          LEFT JOIN attention_reasons ar ON ar.day = d.day::date
           LEFT JOIN panic_daily panic ON panic.day=d.day::date
           LEFT JOIN guard_operational_runtime r
             ON r.singleton = true
@@ -138,6 +141,7 @@ async function loadSiteAnalyticsTrend(pool, companyId, siteId, days) {
           panic_incidents: row.panic_incidents,
           critical: row.critical,
           attention: row.attention,
+          attention_breakdown: row.attention_breakdown,
           duty_sessions: row.duty_sessions,
           data_status: row.data_status
       }))

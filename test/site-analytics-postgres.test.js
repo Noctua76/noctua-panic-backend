@@ -104,6 +104,9 @@ test(
                     (2, 2, 'External Private Site', 1, 'EXT-001', 'active'),
                     (3, 1, 'Inactive Site', 2, 'SYN-002', 'inactive');
 
+                INSERT INTO users (id,full_name,username,password_hash,company_id)
+                VALUES (1,'Synthetic Admin','synthetic-admin','synthetic-hash',1);
+
                 INSERT INTO guards
                     (id, site_id, full_name, username)
                 VALUES
@@ -153,12 +156,16 @@ test(
                 FROM (SELECT date_trunc('day',NOW() AT TIME ZONE 'Europe/Athens')-interval '1 day' AS d) q;
                 INSERT INTO incidents
                     (id, company_id, site_id, guard_ref,
-                     guard_session_id, status, trigger_time)
+                     guard_session_id, status, trigger_time,priority)
                 VALUES
-                    (1, 1, 1, 1, 1, 'active', NOW()-interval '1 minute'),
-                    (2, 2, 2, 2, NULL, 'active', NOW()-interval '1 minute'),
-                    (3, 1, 1, 1, NULL, 'resolved', NOW()-interval '2 days'),
-                    (4, 1, 1, 1, NULL, 'resolved', NOW()+interval '1 hour');
+                    (1, 1, 1, 1, 1, 'active', NOW()-interval '1 minute','High'),
+                    (2, 2, 2, 2, NULL, 'active', NOW()-interval '1 minute','Critical'),
+                    (4, 1, 1, 1, NULL, 'resolved', NOW()+interval '1 hour','High');
+                -- A legacy incident without a canonical receipt, in the disposable test DB only.
+                ALTER TABLE incidents DISABLE TRIGGER guard_ops_incident_source;
+                INSERT INTO incidents (id,company_id,site_id,guard_ref,status,trigger_time,priority)
+                VALUES (3,1,1,1,'resolved',NOW()-interval '2 days',' CRITICAL ');
+                ALTER TABLE incidents ENABLE TRIGGER guard_ops_incident_source;
                 -- The incident writer uses instants interpreted in the database session's UTC zone.
                 -- Row 4 deliberately tests exclusion of a known future instant.
 
@@ -176,6 +183,22 @@ test(
                      'Synthetic incident', 'incident',
                      'synthetic-incident-1', 1,
                      NOW(), 'incident_trigger', NOW());
+                UPDATE guard_operational_history SET acknowledged_by=1,acknowledged_at=NOW()
+                WHERE incident_id=1;
+
+                INSERT INTO guard_operational_history
+                    (company_id,guard_id,site_id,guard_name,site_name,operational_state,severity,
+                    reason_code,description,source_type,source_key,incident_id,started_at,ended_at,
+                    resolution_reason,acknowledged_by,acknowledged_at)
+                VALUES (1,1,1,'Synthetic Guard','Synthetic North','critical','critical',
+                    'PANIC_OPEN','Legacy resolved incident','incident','synthetic-incident-3',3,
+                    NOW()-interval '1 day',NOW(),'source_recovered',1,NOW()-interval '1 day');
+                INSERT INTO guard_operational_history
+                    (company_id,guard_id,site_id,guard_name,site_name,operational_state,severity,
+                    reason_code,description,source_type,source_key,started_at,ended_at,resolution_reason)
+                VALUES (1,1,1,'Synthetic Guard','Synthetic North','attention','attention',
+                    'PATROL_MISSED','Synthetic assessment','patrol','synthetic-attention',
+                    NOW(),NOW(),'source_recovered');
 
                 INSERT INTO guard_operational_occurrences
                     (company_id, source_key, site_id, schedule_type,
@@ -233,6 +256,9 @@ test(
             }
 
             assert.equal(data.trend.points.length, 7);
+            assert.equal(data.trend.points.at(-1).attention_breakdown.PATROL_MISSED,1);
+            assert.equal(data.trend.points.at(-1).attention,1);
+            assert.equal(data.trend.points.reduce((n,p)=>n+p.panic_incidents,0),2);
 
             assert.ok(
                 data.trend.points.some(
@@ -285,9 +311,19 @@ test(
                 null
             );
 
-            assert.equal(
-                data.incidents.recorded_incidents, 2
-            );
+            assert.equal(data.incidents.recorded_incidents,2);
+            assert.equal(data.incidents.high_priority_incidents,2);
+            assert.equal(data.incidents.legacy_calendar_date_incidents,1);
+            assert.equal(data.incidents.acknowledged_incidents,2);
+            assert.equal(data.incidents.acknowledgement_samples,1);
+            assert.equal(data.incidents.unknown_acknowledgement_time,1);
+            assert.equal(data.incidents.source_records,undefined);
+            assert.equal(data.punctuality.late_evidence,undefined);
+            assert.equal(data.patrols.patrols.manual.unknown_reasons.owner_not_unique,1);
+            const audit=await loaders.incidents(pool,1,1,7,{includeEvidence:true});
+            assert.deepEqual(audit.source_records.map(r=>Number(r.incident_id)),[1,3]);
+            const starts=await loaders.punctuality(pool,1,1,7,{includeEvidence:true});
+            assert.equal(starts.late_evidence[0].deviation_minutes,30);
 
             assert.equal(
                 data.workload.verified_guard_hours, 7.5

@@ -8,7 +8,7 @@ const {
 } = require("./guard-shift-punctuality");
 const { analyticsRoute, analyticsError } = require("./site-analytics-access");
 
-async function loadSiteAnalyticsPunctuality(pool, companyId, siteId, days) {
+async function loadSiteAnalyticsPunctuality(pool, companyId, siteId, days, {includeEvidence=false}={}) {
   const data = await readOnly(pool, async client => {
       const siteResult = await client.query(`
           SELECT
@@ -95,6 +95,7 @@ async function loadSiteAnalyticsPunctuality(pool, companyId, siteId, days) {
   };
 
   let lateSeconds = 0;
+  const lateEvidence = [];
   let continuationCandidates = 0;
   const assessed = data.rows.map(row=>({row,shift:shiftPunctuality(row)}));
 
@@ -129,6 +130,8 @@ async function loadSiteAnalyticsPunctuality(pool, companyId, siteId, days) {
 
       if (shift.punctuality === "late") {
           lateSeconds += shift.deviation_seconds;
+      if(includeEvidence)lateEvidence.push({session_id:row.session_id,scheduled_start:shift.scheduled_start,
+        recorded_start:shift.actual_start,deviation_minutes:Math.round(shift.deviation_seconds/6)/10});
       }
   }
 
@@ -162,6 +165,7 @@ async function loadSiteAnalyticsPunctuality(pool, companyId, siteId, days) {
               lateSeconds / counts.late / 60 * 10
           ) / 10
           : null,
+      ...(includeEvidence?{late_evidence:lateEvidence}:{}),
       completeness: "not_guaranteed",
       metric_basis: "recorded_dated_guard_sessions",
       updated_at: new Date().toISOString()

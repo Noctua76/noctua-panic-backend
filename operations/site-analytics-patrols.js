@@ -149,7 +149,15 @@ async function loadSiteAnalyticsPatrols(pool, companyId, siteId, days) {
                   THEN 'pending'
 
                   ELSE 'unknown'
-              END AS outcome
+              END AS outcome,
+              CASE
+                WHEN o.owner_count IS DISTINCT FROM 1 THEN 'owner_not_unique'
+                WHEN o.coverage_limited THEN 'limited_evidence'
+                WHEN o.last_assessed_at IS NULL OR o.next_assessment_at IS NOT NULL THEN 'assessment_incomplete'
+                WHEN ob.last_evaluated_at IS NULL OR ob.source_key IS NULL THEN 'observation_missing'
+                WHEN logs.total > 1 THEN 'multiple_logs'
+                ELSE 'eligibility_or_outcome_unverified'
+              END AS unknown_reason
           FROM candidates o
 
           LEFT JOIN guard_operational_patrol_observations ob
@@ -247,7 +255,8 @@ async function loadSiteAnalyticsPatrols(pool, companyId, siteId, days) {
       completed_late: 0,
       missed: 0,
       pending: 0,
-      unknown: 0
+      unknown: 0,
+      unknown_reasons: {}
   });
 
   const groups = {
@@ -265,15 +274,14 @@ async function loadSiteAnalyticsPatrols(pool, companyId, siteId, days) {
 
       const outcome = fresh ? row.outcome : "unknown";
 
-      if (
-          Object.prototype.hasOwnProperty.call(
-              group,
-              outcome
-          ) && outcome !== "total"
-      ) {
+      if (["completed","completed_late","missed","pending","unknown"].includes(outcome)) {
           group[outcome]++;
       } else {
           group.unknown++;
+      }
+      if(!["completed","completed_late","missed","pending"].includes(outcome)){
+          const reason=!fresh?"assessment_not_current":row.unknown_reason||"eligibility_or_outcome_unverified";
+          group.unknown_reasons[reason]=(group.unknown_reasons[reason]||0)+1;
       }
   }
 
