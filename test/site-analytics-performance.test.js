@@ -37,7 +37,7 @@ test("requirements must have a historical baseline; roster changes are captured 
  assert.equal(requirementEvidence({...params,history:[history[0],{...history[1],shift_rules:{shifts:[]}}]}).required_schedule_complete,false);
 });
 test("incident frequency elevates review with weaknesses but never directly penalizes guards",()=>{
- const coverage={required_schedule_complete:true,history_covers_selected_period:true,recorded_required_coverage_percent:95,historical_unknown_sessions:0,observed_late_replacements:1,observed_handover_samples:10,observed_handover_percent:80,historical_staffing_quality:90};
+ const coverage={required_schedule_complete:true,history_covers_selected_period:true,recorded_required_coverage_percent:95,historical_unknown_sessions:0,observed_late_replacements:1,observed_handover_samples:10,observed_handover_percent:80,historical_staffing_complete:true,minimum_assigned_guards:4,average_assigned_guards:4,historical_staffing_quality:90};
  const punctuality={punctuality_percent:80,known_schedule_sessions:10,schedule_unknown:0,late:2};
  const patrols={data_status:"fresh",patrols:{recurring:{known_final_outcomes:10,completed:9,unknown:0}}};
  const incidents={recorded_incidents:2,legacy_calendar_date_incidents:0,unknown_trigger_time:0,resolution_percent:100};
@@ -63,7 +63,7 @@ test("24/7 with three guards requires 168 weekly hours and has 71.4% reference c
 });
 
 test("summary uses the exact weighted score inputs and never promotes incomplete data",()=>{
- const coverage={required_schedule_complete:true,history_covers_selected_period:true,recorded_required_coverage_percent:94,historical_unknown_sessions:0,observed_handover_samples:10,observed_handover_percent:72,historical_staffing_quality:95.2,observed_late_replacements:1};
+ const coverage={required_schedule_complete:true,history_covers_selected_period:true,recorded_required_coverage_percent:94,historical_unknown_sessions:0,observed_handover_samples:10,observed_handover_percent:72,historical_staffing_complete:true,minimum_assigned_guards:4,average_assigned_guards:4,historical_staffing_quality:95.2,observed_late_replacements:1};
  const punctuality={punctuality_percent:80,known_schedule_sessions:10,schedule_unknown:0,late:2};
  const patrols={data_status:"fresh",patrols:{recurring:{known_final_outcomes:20,completed:13,unknown:0,missed:7}}};
  const incidents={recorded_incidents:5,high_priority_incidents:2,legacy_calendar_date_incidents:0,unknown_trigger_time:0,resolution_percent:60};
@@ -77,6 +77,9 @@ test("summary uses the exact weighted score inputs and never promotes incomplete
  assert.equal(missing.site_performance_score,null);
  assert.equal(missing.assessment_components[0].status,"insufficient_data");
  assert.equal(missing.assessment_components[3].value,null);
+ const contradictory=assess({coverage:{...coverage,historical_staffing_complete:false,minimum_assigned_guards:null,average_assigned_guards:null},punctuality,patrols,incidents});
+ assert.equal(contradictory.assessment_components[3].value,null);
+ assert.equal(contradictory.staffing_adequacy,null);
  const noIncidents=assess({coverage,punctuality,patrols,incidents:{recorded_incidents:0,unknown_trigger_time:0}});
  assert.equal(noIncidents.assessment_components[4].status,"not_applicable");
  assert.equal(noIncidents.site_performance_score,Math.round((94*.25+72*.15+65*.25+95.2*.2)/.85));
