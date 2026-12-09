@@ -157,7 +157,14 @@ function assess({coverage:c,punctuality:p,patrols:t,incidents:i,workload:w}){
  const hasResponse=Number.isFinite(response);
  const incidentNA=i?.recorded_incidents===0&&i?.unknown_trigger_time===0;
  const handover=c?.observed_handover_samples>=5&&Number.isFinite(c.observed_handover_percent)?c.observed_handover_percent:null;
- const staffing=Number.isFinite(c?.historical_staffing_quality)?c.historical_staffing_quality:null;
+ // A historical staffing score is usable only when the dated staffing
+ // evidence that supports it is complete and its visible summary fields are
+ // available. This prevents a standalone percentage from being presented
+ // while the same report shows the historical roster as No Data.
+ const staffingEvidenceComplete=c?.historical_staffing_complete===true&&
+  Number.isFinite(c?.minimum_assigned_guards)&&Number.isFinite(c?.average_assigned_guards);
+ const staffing=staffingEvidenceComplete&&Number.isFinite(c?.historical_staffing_quality)
+  ?c.historical_staffing_quality:null;
  // Expose the exact five inputs to the existing weighted site score.
  // Missing evidence is never converted into a numerical score or a green bar.
  const components=[
