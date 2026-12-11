@@ -174,6 +174,7 @@ const alertDispatcher = createAlertDispatcher({
   env: process.env,
   fetchImpl: fetch,
   voiceClient: vonageVoice,
+  onTestReserved: () => emailNotifications.kick(),
 });
 
 
@@ -7827,7 +7828,6 @@ app.post("/alerts/test", requireAuth, async (req, res) => {
       message: text,
     });
 
-    emailNotifications.kick();
     return res.json({
       status: "ok",
       email: {status: "queued", source_event_id: result.test_id},

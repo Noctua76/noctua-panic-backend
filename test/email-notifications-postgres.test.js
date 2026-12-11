@@ -28,7 +28,7 @@ async function isolated(fn){
  else await q(`INSERT INTO incidents(id,company_id,site_id,guard_ref,guard_session_id,incident_ref,trigger_time,ai_summary) VALUES($1,$2::int,$2::bigint,$2::bigint,$3,'INC-SYNTHETIC',NOW(),'Panic alert triggered from web app.')`,[id,company,company===1?1:null]);
  };
  await fn({pool,q,service,calls,logs,user,exception,event,fetchImpl,local});
- }finally{service.stop();await pool.end();await admin.query('DROP DATABASE '+db+' WITH (FORCE)');await admin.end();}
+ }finally{service.stop();await pool.end();await admin.query('DROP DATABASE '+db);await admin.end();}
 }
 test('email normalization rejects recipient lists and header injection',()=>{
  for(const v of ['','bad','a@example.invalid,b@example.invalid','Name <a@example.invalid>','a@example.invalid\r\nBcc: other@example.invalid','a..b@example.invalid','.a@example.invalid'])assert.equal(normalizeEmail(v),null);
@@ -134,6 +134,70 @@ test('real PostgreSQL: tenant email policy, capture, delivery and idempotency',{
   assert.equal((await ctx.detectShiftDelayEvents()).length,1);assert.equal((await ctx.detectShiftDelayEvents()).length,0);
   const rows=await q("SELECT * FROM operational_events WHERE event_type='SHIFT_DELAY' AND event_status='open'");assert.equal(rows.length,1);
   assert.equal(Number((await q('SELECT * FROM notification_email_sources'))[0].company_id),2);
+ }));
+ for (const failure of ['none','sms','voice','audit']) await t.test(`canonical Test Alert commits before providers; ${failure} failure preserves email, history and IDs`,()=>isolated(async({pool,q,service,calls})=>{
+  const {createAlertDispatcher}=require('../notifications/alert-dispatch');
+  const {createTestAlertResultReader}=require('../notifications/alert-result-reader');
+  const vm=require('node:vm');
+  await q(`INSERT INTO alert_recipients(company_id,full_name,phone,sms_enabled,voice_enabled,active)
+    VALUES(1,'Synthetic phone','+3010000001',true,true,true),(2,'Other phone','+3020000002',true,true,true)`);
+  if(failure==='audit')await q(`CREATE FUNCTION synthetic_phone_audit_fault() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+    IF NEW.event_type='SMS_NOTIFICATION_RESULT' THEN RAISE EXCEPTION 'SYNTHETIC_AUDIT_FAILURE'; END IF; RETURN NEW; END $$;
+    CREATE TRIGGER synthetic_phone_audit_fault BEFORE INSERT ON alert_events FOR EACH ROW EXECUTE FUNCTION synthetic_phone_audit_fault()`);
+  let canonical,phoneCalls=0;const woke=[];
+  const dispatcher=createAlertDispatcher({pool,env:{},voiceClient:{voice:{}},onTestReserved:id=>{canonical=id;woke.push(id);}});
+  for(const [channel,method] of [['sms','sendSms'],['voice','startVoiceCall']])dispatcher.provider[method]=async phone=>{
+    phoneCalls++;assert.equal(phone,'+3010000001');assert.ok(canonical);
+    // A separate pool query sees the COMMITTED trigger source before either provider executes.
+    assert.equal((await q("SELECT * FROM notification_email_sources WHERE notification_type='TEST_ALERT' AND source_id=$1 AND company_id=1",[canonical])).length,1);
+    assert.equal((await q("SELECT * FROM alert_events WHERE event_type='test_alert'",[])).length,1);
+    if(failure===channel)throw Error('SYNTHETIC_UNHANDLED_PROVIDER_FAILURE');
+    return {phone,status:'submitted',provider:'vonage',...(channel==='sms'?{provider_message_id:'synthetic-sms',provider_status_code:'0'}:{provider_call_uuid:'synthetic-voice'})};
+  };
+  const server=fs.readFileSync(path.join(__dirname,'../server.js'),'utf8');
+  const route=server.slice(server.indexOf('app.post("/alerts/test"'),server.indexOf('app.get("/settings/test-alerts/'));
+  let handler,status=200,body;
+  vm.runInNewContext(route,{app:{post:(_path,...handlers)=>handler=handlers.at(-1)},requireAuth:()=>{},alertDispatcher:dispatcher,Date,console:{error:()=>{}}});
+  await handler({auth:{effective_company_id:1},body:{company_id:2,test_id:999,source:'UNTRUSTED'}},{status(n){status=n;return this;},json(d){body=d;return this;}});
+  assert.equal(status,200);assert.equal(body.status,'ok');assert.equal(body.result.test_id,canonical);assert.equal(body.email.source_event_id,canonical);
+  assert.equal(phoneCalls,2);assert.deepEqual(woke,[canonical]);
+  assert.equal(body.result.sms.submitted,failure==='sms'?0:1);assert.equal(body.result.voice.submitted,failure==='voice'?0:1);
+  assert.ok(body.result.notifications.sms.concat(body.result.notifications.voice).every(r=>r.test_id===canonical));
+  if(failure==='audit')assert.equal(body.result.audit_error_code,'TEST_PHONE_AUDIT_FAILED');
+  const summaries=await q("SELECT * FROM alert_events WHERE event_type='test_alert'");assert.equal(summaries.length,1);
+  assert.equal(summaries[0].event_payload.result.test_id,canonical);assert.deepEqual(summaries[0].event_payload.result,body.result);
+  const audits=await q("SELECT event_payload FROM alert_events WHERE event_type IN ('SMS_NOTIFICATION_RESULT','VOICE_CALL_SUBMITTED','VOICE_CALL_FAILED')");
+  assert.ok(audits.length>0);assert.ok(audits.every(r=>r.event_payload.test_id===canonical));
+  await service.run();assert.equal(calls.length,3);assert.ok(calls.every(c=>c.TextBody.includes('Test event ID: '+canonical)&&!c.To.includes('user7')));
+  const deliveries=await service.results(1,'TEST_ALERT',canonical);assert.equal(deliveries.length,3);assert.ok(deliveries.every(d=>d.status==='sent'));
+  const reader=createTestAlertResultReader({pool,hydrateTestAlertRows:async rows=>rows.map(r=>({...r.event_payload.result,test_id:r.id}))});
+  assert.deepEqual(await reader.getById(1,canonical),body.result);assert.equal(await reader.getById(2,canonical),null);
+  const restarted=createAlertDispatcher({pool,env:{},voiceClient:{voice:{}}});
+  restarted.provider.sendSms=restarted.provider.startVoiceCall=()=>assert.fail('Must not redispatch phones on canonical replay');
+  assert.deepEqual(await restarted.dispatchAlertNotifications({mode:'test',companyId:1,source:'Dashboard Settings',message:'synthetic',test_id:canonical}),body.result);
+  await assert.rejects(restarted.dispatchAlertNotifications({mode:'test',companyId:2,source:'Dashboard Settings',message:'synthetic',test_id:canonical}),/TEST_ALERT_NOT_FOUND/);
+  await service.run();assert.equal(calls.length,3);assert.equal((await q("SELECT * FROM alert_events WHERE event_type='test_alert'")).length,1);
+  assert.equal((await q("SELECT * FROM notification_email_sources WHERE notification_type='TEST_ALERT'")).length,1);
+  assert.equal((await q('SELECT * FROM notification_email_deliveries')).length,3);
+ }));
+ await t.test('email failure leaves phone results unchanged; in-flight canonical replay on restart never repeats providers',()=>isolated(async({pool,q,event})=>{
+  const {createAlertDispatcher}=require('../notifications/alert-dispatch');
+  await q("INSERT INTO alert_recipients(company_id,full_name,phone,sms_enabled,voice_enabled,active) VALUES(1,'Synthetic phone','+3010000001',true,true,true)");
+  let id,release,started;const began=new Promise(resolve=>started=resolve),held=new Promise(resolve=>release=resolve);let phoneCalls=0;
+  const dispatcher=createAlertDispatcher({pool,env:{},voiceClient:{voice:{}},onTestReserved:value=>id=value});
+  dispatcher.provider.sendSms=async phone=>{phoneCalls++;started();await held;return {phone,status:'submitted',provider:'vonage',provider_message_id:'synthetic-sms'};};
+  dispatcher.provider.startVoiceCall=async phone=>{phoneCalls++;return {phone,status:'submitted',provider:'vonage',provider_call_uuid:'synthetic-call'};};
+  const first=dispatcher.dispatchAlertNotifications({mode:'test',companyId:1,source:'Dashboard Settings',message:'synthetic'});
+  await began;assert.ok(id);
+  const restart=createAlertDispatcher({pool,env:{},voiceClient:{voice:{}}});
+  restart.provider.sendSms=restart.provider.startVoiceCall=()=>assert.fail('No automatic replay of uncertain phone attempts');
+  const replay=await restart.dispatchAlertNotifications({mode:'test',companyId:1,source:'Dashboard Settings',message:'synthetic',test_id:id});assert.equal(replay.status,'processing');assert.equal(replay.test_id,id);
+  const failingEmail=createEmailNotificationService({pool,env:{},fetchImpl:()=>assert.fail('No live delivery')});
+  await failingEmail.run();assert.equal((await q("SELECT * FROM notification_email_deliveries WHERE status='failed'")).length,3);
+  release();const result=await first;assert.equal(result.status,'completed');assert.equal(result.sms.submitted,1);assert.equal(result.voice.submitted,1);
+  assert.equal(phoneCalls,2);assert.equal(result.test_id,id);assert.equal((await q("SELECT * FROM alert_events WHERE event_type='test_alert'")).length,1);
+  assert.equal((await q("SELECT * FROM notification_email_sources WHERE notification_type='TEST_ALERT'")).length,1);
+  await failingEmail.run();assert.equal((await q('SELECT * FROM notification_email_deliveries')).length,3);
  }));
  await t.test('Postmark failure cannot undo the persisted incident or affect successful SMS/Voice response',()=>isolated(async({pool,q,service,event})=>{
   await event('PANIC_ALERT');const before=await q('SELECT * FROM incidents');

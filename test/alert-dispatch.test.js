@@ -8,6 +8,11 @@ const {
 } = require("../notifications/alert-dispatch");
 const { createVonageProvider, parseSmsProviderResponse } = require("../notifications/vonage");
 
+function transactionalPool(pool) {
+  pool.connect = async () => ({query: pool.query.bind(pool), release() {}});
+  return pool;
+}
+
 function mockPool(recipients = [], summaryId = 1001) {
   const queries = [];
   return {
@@ -112,7 +117,7 @@ test("dispatcher uses database recipients and reports provider partial failure",
   ]);
   let smsRequest = 0;
   const dispatcher = createAlertDispatcher({
-    pool,
+    pool: transactionalPool(pool),
     env: {
       ALERT_RECIPIENTS: "+399",
       VONAGE_API_KEY: "key",
@@ -177,7 +182,7 @@ test("a company without database recipients cannot use global environment number
   const pool = mockPool([]);
   let providerCalls = 0;
   const dispatcher = createAlertDispatcher({
-    pool,
+    pool: transactionalPool(pool),
     env: {
       ALERT_RECIPIENTS: "+301,+301,+302",
       VONAGE_API_KEY: "key",
@@ -242,7 +247,7 @@ test("recipient lookup remains scoped to the authenticated company", async () =>
     },
   };
   const dispatcher = createAlertDispatcher({
-    pool,
+    pool: transactionalPool(pool),
     env: {
       ALERT_RECIPIENTS: "+399",
       VONAGE_API_KEY: "key",
@@ -282,7 +287,7 @@ test("voice response without UUID is a provider failure", async () => {
     source: "database",
   }]);
   const dispatcher = createAlertDispatcher({
-    pool,
+    pool: transactionalPool(pool),
     env: { VONAGE_FROM_NUMBER: "+300" },
     fetchImpl: async () => { throw new Error("SMS must not be called"); },
     voiceClient: {
