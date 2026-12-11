@@ -109,8 +109,11 @@ test("mapped preview auth context resolves Supervisor permissions but remains re
   const passwordGate = serverSource.indexOf("enforceDashboardPasswordChange(req, res)");
   const authorization = serverSource.indexOf("await dashboardRbac.resolveAuthorization(req.auth)", passwordGate);
   const readOnlyGate = serverSource.indexOf("blockReadOnlyMutation(", authorization);
-  const permissionGate = serverSource.indexOf("dashboardRbac.enforceRequestPermission(req, res, next)", readOnlyGate);
+  const permissionGate = serverSource.indexOf("await dashboardRbac.enforceRequestPermission(req, res, async () => {", readOnlyGate);
   assert.ok(passwordGate >= 0 && authorization > passwordGate && readOnlyGate > authorization && permissionGate > readOnlyGate);
+  const siteGate = serverSource.indexOf("await enforceOperationalSiteAccess(req, res, pool)", permissionGate);
+  const continuation = serverSource.indexOf("next();", siteGate);
+  assert.ok(siteGate > permissionGate && continuation > siteGate, "site boundary follows authorization and precedes continuation");
 });
 
 test("temporary preview backfill is scoped and idempotent", () => {

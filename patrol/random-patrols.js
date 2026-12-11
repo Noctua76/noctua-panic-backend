@@ -115,7 +115,7 @@ async function generateRandomPatrolsForCurrentLocalDay(pool) {
       ON pp.id = rpc.patrol_point_id
       AND pp.site_id = rpc.site_id
       AND pp.active = TRUE
-    WHERE rpc.enabled = TRUE
+    WHERE rpc.enabled = TRUE AND s.status <> 'archived'
       AND c.status IN ('active', 'pilot')
       AND rpc.effective_from_date <=
         (NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))::date

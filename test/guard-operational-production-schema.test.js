@@ -25,7 +25,10 @@ test('complete production schema: migration, runtime, reassignment, missing owne
    const actual=await catalog();
    // Exact additive requirement-history and internal-email additions; preserve every existing contract.
    const expectedTriggers=['site_analytics_guard_requirement_insert_delete','site_analytics_guard_requirement_update','site_analytics_site_requirement_insert','site_analytics_site_requirement_update','site_analytics_requirement_immutable','notification_email_exception_guard','notification_email_capture_shift','notification_email_capture_panic','notification_email_capture_test'].sort();
-   const expectedFunctions=['site_analytics_record_requirement(integer)','site_analytics_site_requirement_change()','site_analytics_guard_requirement_change()','site_analytics_requirement_immutable()','notification_email_exception_guard()','notification_email_capture()'].sort();
+   const expectedFunctions=['site_analytics_record_requirement(integer)','site_analytics_site_requirement_change()','site_analytics_guard_requirement_change()','site_analytics_requirement_immutable()','notification_email_exception_guard()','notification_email_capture()','reject_archived_site_operation()'].sort();
+   const archiveTriggers=actual.triggers.filter(r=>r.tgname==='archived_site_new_operation');
+   assert.deepEqual(archiveTriggers.map(r=>r.table_name).sort(),['guard_sessions','guard_shifts','scheduled_shifts','incidents','guard_shift_reports','patrol_points','patrol_schedules','patrol_logs','patrol_scans','random_patrol_days','random_patrol_occurrences','operational_events','push_subscriptions'].sort());
+   actual.triggers=actual.triggers.filter(r=>r.tgname!=='archived_site_new_operation');
    const newTriggers=actual.triggers.filter(r=>expectedTriggers.includes(r.tgname));
    const newFunctions=actual.functions.filter(r=>expectedFunctions.includes(r.signature));
    assert.deepEqual(newTriggers.map(r=>r.tgname).sort(),expectedTriggers);

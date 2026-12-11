@@ -419,7 +419,7 @@ function createSystemStatusService({ pool, env = process.env, fetchImpl = fetch,
                  OR (ae.event_type = 'SMS_NOTIFICATION_RESULT' AND ae.status = 'failed')
             ))[1] AS last_error
         FROM alert_events ae
-        WHERE ae.company_id = $1
+        WHERE ae.company_id = $1 AND (ae.site_id IS NULL OR EXISTS(SELECT 1 FROM sites status_site WHERE status_site.id=ae.site_id AND status_site.company_id=$1 AND status_site.status <> 'archived'))
       `, [companyId]),
       pool.query(`
         SELECT
@@ -428,7 +428,7 @@ function createSystemStatusService({ pool, env = process.env, fetchImpl = fetch,
           (ARRAY_AGG(COALESCE(ae.event_payload->>'error', ae.status) ORDER BY ae.created_at DESC)
             FILTER (WHERE ae.status IN ('failed','rejected','busy','unanswered','cancelled','timeout')))[1] AS last_error
         FROM alert_events ae
-        WHERE ae.company_id = $1
+        WHERE ae.company_id = $1 AND (ae.site_id IS NULL OR EXISTS(SELECT 1 FROM sites status_site WHERE status_site.id=ae.site_id AND status_site.company_id=$1 AND status_site.status <> 'archived'))
           AND (ae.provider_call_uuid IS NOT NULL OR ae.event_type LIKE 'VOICE%')
       `, [companyId]),
       pool.query(`
@@ -436,15 +436,15 @@ function createSystemStatusService({ pool, env = process.env, fetchImpl = fetch,
           MAX(oe.email_sent_at) FILTER (WHERE oe.email_status = 'sent') AS last_success,
           MAX(oe.updated_at) FILTER (WHERE oe.email_status = 'failed') AS last_failure,
           (ARRAY_AGG(oe.email_error ORDER BY oe.updated_at DESC) FILTER (WHERE oe.email_status = 'failed'))[1] AS last_error
-        FROM operational_events oe JOIN sites s ON s.id = oe.site_id WHERE s.company_id = $1
+        FROM operational_events oe JOIN sites s ON s.id = oe.site_id WHERE s.company_id = $1 AND s.status <> 'archived'
       `, [companyId]),
       pool.query(`
         SELECT
           COUNT(*) FILTER (WHERE ps.active = TRUE)::int AS active_subscriptions,
           COUNT(DISTINCT ps.guard_id) FILTER (WHERE ps.active = TRUE)::int AS subscribed_guards,
           MAX(ps.last_seen) FILTER (WHERE ps.active = TRUE) AS last_subscription_seen,
-          (SELECT MAX(ppn.sent_at) FROM patrol_push_notifications ppn JOIN sites sx ON sx.id = ppn.site_id WHERE sx.company_id = $1) AS last_success
-        FROM push_subscriptions ps JOIN sites s ON s.id = ps.site_id WHERE s.company_id = $1
+          (SELECT MAX(ppn.sent_at) FROM patrol_push_notifications ppn JOIN sites sx ON sx.id = ppn.site_id WHERE sx.company_id = $1 AND sx.status <> 'archived') AS last_success
+        FROM push_subscriptions ps JOIN sites s ON s.id = ps.site_id WHERE s.company_id = $1 AND s.status <> 'archived'
       `, [companyId]),
       pool.query(`
         SELECT
@@ -454,7 +454,7 @@ function createSystemStatusService({ pool, env = process.env, fetchImpl = fetch,
         FROM sites s
         LEFT JOIN patrol_schedules ps ON ps.site_id = s.id
         LEFT JOIN patrol_logs pl ON pl.site_id = s.id
-        WHERE s.company_id = $1
+        WHERE s.company_id = $1 AND s.status <> 'archived'
       `, [companyId]),
       pool.query(PATROL_MISSED_STATS_SQL, [companyId, null]),
       pool.query(`
@@ -465,7 +465,7 @@ function createSystemStatusService({ pool, env = process.env, fetchImpl = fetch,
           MAX(ae.created_at) FILTER (WHERE ae.status = 'failed') AS last_failure,
           (ARRAY_AGG(COALESCE(ae.event_payload->>'error', ae.status) ORDER BY ae.created_at DESC)
             FILTER (WHERE ae.status = 'failed'))[1] AS last_error
-        FROM incidents i LEFT JOIN alert_events ae ON ae.incident_id = i.id WHERE i.company_id = $1
+        FROM incidents i LEFT JOIN alert_events ae ON ae.incident_id = i.id WHERE i.company_id = $1 AND EXISTS(SELECT 1 FROM sites current_site WHERE current_site.id=i.site_id AND current_site.company_id=$1 AND current_site.status <> 'archived')
       `, [companyId]),
       stateRows("tenant", companyId),
       stateRows("platform", 0),
@@ -541,13 +541,14 @@ function createSystemStatusService({ pool, env = process.env, fetchImpl = fetch,
   async function tenantOverview(companyId) {
     const result = await pool.query(`
       SELECT
-        (SELECT COUNT(*)::int FROM sites WHERE company_id = $1) AS total_sites,
+        (SELECT COUNT(*)::int FROM sites WHERE company_id = $1 AND status <> 'archived') AS total_sites,
         (
           SELECT COUNT(*)::int
           FROM guard_sessions gs
           JOIN guards g ON g.id = gs.guard_id
           JOIN sites s ON s.id = gs.site_id
-          WHERE s.company_id = $1 AND gs.logout_time IS NULL AND g.access_mode = 'standard'
+          JOIN sites current_assignment ON current_assignment.id=g.site_id AND current_assignment.company_id=s.company_id AND current_assignment.status <> 'archived'
+          WHERE s.company_id = $1 AND s.status = 'active' AND gs.logout_time IS NULL AND g.access_mode = 'standard'
             AND (gs.scheduled_shift_end IS NULL OR gs.scheduled_shift_end + INTERVAL '15 minutes' > (NOW() AT TIME ZONE COALESCE((SELECT timezone FROM companies WHERE id = $1), 'Europe/Athens')))
             AND gs.last_heartbeat > NOW() - INTERVAL '90 seconds'
         ) AS active_guards

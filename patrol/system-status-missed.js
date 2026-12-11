@@ -21,7 +21,7 @@ const PATROL_MISSED_STATS_SQL = `
       clock.local_now,
       (ps.interval_hours || ' hours')::interval
     ) slots(expected_at)
-    WHERE s.company_id = $1
+    WHERE s.company_id = $1 AND s.status <> 'archived'
       AND ps.schedule_type = 'recurring'
       AND ps.active = TRUE
       AND ps.start_time IS NOT NULL
@@ -49,7 +49,7 @@ const PATROL_MISSED_STATS_SQL = `
     JOIN sites s ON s.id = ps.site_id
     JOIN companies c ON c.id = s.company_id
     CROSS JOIN runtime
-    WHERE s.company_id = $1
+    WHERE s.company_id = $1 AND s.status <> 'archived'
       AND ps.schedule_type = 'manual'
       AND ps.active = TRUE
       AND ps.scheduled_date + ps.scheduled_time
@@ -81,7 +81,7 @@ const PATROL_MISSED_STATS_SQL = `
       ON s.id = rpo.site_id
      AND s.company_id = rpo.company_id
     CROSS JOIN runtime
-    WHERE rpo.company_id = $1
+    WHERE rpo.company_id = $1 AND EXISTS(SELECT 1 FROM sites rs WHERE rs.id=rpo.site_id AND rs.company_id=$1 AND rs.status <> 'archived')
       AND rpo.scheduled_at
         >= (runtime.utc_now AT TIME ZONE COALESCE(rpd.timezone, 'Europe/Athens')) - INTERVAL '30 days'
       AND rpo.scheduled_at + INTERVAL '2 hours'

@@ -23,7 +23,7 @@ test("tenant SMS and Voice history remains company scoped and separate from plat
   const tenantServices = systemStatusSource.slice(tenantServicesStart, tenantServicesEnd);
 
   assert.match(tenantServices, /FROM alert_events ae\s*WHERE ae\.company_id = \$1/);
-  assert.match(tenantServices, /WHERE ae\.company_id = \$1\s*AND \(ae\.provider_call_uuid/);
+  assert.match(tenantServices, /WHERE ae\.company_id = \$1 AND \(ae\.site_id IS NULL OR EXISTS\(SELECT 1 FROM sites status_site WHERE status_site\.id=ae\.site_id AND status_site\.company_id=\$1 AND status_site\.status <> 'archived'\)\)\s*AND \(ae\.provider_call_uuid/);
   assert.match(systemStatusSource, /sms_gateway: \{ \.\.\.platformByName\.sms_gateway, tenant_operation: tenantByName\.sms_gateway \}/);
   assert.match(systemStatusSource, /voice_calls: \{ \.\.\.platformByName\.voice_calls, tenant_operation: tenantByName\.voice_calls \}/);
 });

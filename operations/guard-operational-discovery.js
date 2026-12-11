@@ -3,7 +3,7 @@ const BATCH_SIZE=200;
 // The only series is an integer series bounded BEFORE expansion, not a series
 // spanning activation..now. A schedule's durable cursor supplies its next slot.
 const OCCURRENCE_BOUNDS_SQL=`WITH source AS MATERIALIZED (
- SELECT ps.*,s.company_id,COALESCE(co.timezone,'Europe/Athens') AS tz,pp.active AS point_active,
+ SELECT ps.*,s.company_id,s.status AS site_status,COALESCE(co.timezone,'Europe/Athens') AS tz,pp.active AS point_active,
  r.activated_at AT TIME ZONE COALESCE(co.timezone,'Europe/Athens') ::text AS floor_at,
  (ps.created_at AT TIME ZONE COALESCE(co.timezone,'Europe/Athens'))::date+ps.start_time AS anchor
  FROM patrol_schedules ps JOIN sites s ON s.id=ps.site_id JOIN companies co ON co.id=s.company_id
@@ -16,13 +16,13 @@ const OCCURRENCE_BOUNDS_SQL=`WITH source AS MATERIALIZED (
 const OCCURRENCES_SQL=`${OCCURRENCE_BOUNDS_SQL}, slots AS (
  SELECT b.*,first_at+n*(interval_hours||' hours')::interval AS local_at FROM bounds b
  CROSS JOIN LATERAL generate_series(0,CASE WHEN b.schedule_type='recurring' AND b.interval_hours>0 AND b.first_at<=NOW() AT TIME ZONE b.tz THEN LEAST($3::int-1,FLOOR(EXTRACT(EPOCH FROM((NOW() AT TIME ZONE b.tz)-b.first_at))/(b.interval_hours*3600))::int) ELSE -1 END) n
- WHERE schedule_type='recurring'
- UNION ALL SELECT b.*,first_at FROM bounds b WHERE schedule_type='manual' AND first_at>=floor_at AND first_at<=NOW() AT TIME ZONE tz
+ WHERE site_status <> 'archived' AND schedule_type='recurring'
+ UNION ALL SELECT b.*,first_at FROM bounds b WHERE site_status <> 'archived' AND schedule_type='manual' AND first_at>=floor_at AND first_at<=NOW() AT TIME ZONE tz
 ) SELECT schedule_type,schedule_id,company_id,site_id,patrol_point_id,tz,local_at::text AS local_at FROM (SELECT slots.*,id AS schedule_id FROM slots) q`;
 // Coverage is maintained by per-occurrence deltas; no historical scan at read time.
-const COVERAGE_SQL='SELECT ambiguous_patrols FROM guard_operational_coverage_totals WHERE company_id=$1';
+const COVERAGE_SQL="SELECT COUNT(*) AS ambiguous_patrols FROM guard_operational_occurrences o JOIN sites s ON s.id=o.site_id AND s.company_id=o.company_id WHERE o.company_id=$1 AND o.coverage_limited AND s.status <> 'archived'";
 const OWNERS_SQL=`SELECT gs.id AS session_id,gs.guard_id,gs.scheduled_shift_end::text AS scheduled_shift_end
- FROM guard_sessions gs JOIN guards g ON g.id=gs.guard_id AND g.access_mode='standard' JOIN sites owned ON owned.id=g.site_id AND owned.company_id=$1
+ FROM guard_sessions gs JOIN guards g ON g.id=gs.guard_id AND g.access_mode='standard' JOIN sites owned ON owned.id=g.site_id AND owned.company_id=$1 AND owned.status <> 'archived'
  WHERE gs.site_id=$2 AND gs.scheduled_shift_start IS NOT NULL AND gs.scheduled_shift_end>gs.scheduled_shift_start
  AND tsrange(gs.scheduled_shift_start,GREATEST(gs.scheduled_shift_start,gs.scheduled_shift_end),'[)') @> $3::timestamp LIMIT 2`;
 
@@ -34,7 +34,7 @@ async function occurrenceEligibility(c,o){
        ELSE ps.id IS NOT NULL AND ps.site_id=$2 AND ps.schedule_type=$4 END AS source_valid,
   COALESCE(ps.active,true) AS schedule_active,pp.active AS point_active,COALESCE(rpd.timezone,'Europe/Athens') AS source_timezone,
   is_company_operational_at($1,$3::timestamp,$5) AS company_operational
-  FROM companies co JOIN sites si ON si.company_id=co.id AND si.id=$2
+  FROM companies co JOIN sites si ON si.company_id=co.id AND si.id=$2 AND si.status <> 'archived'
   LEFT JOIN patrol_schedules ps ON ps.id=$6
   LEFT JOIN random_patrol_occurrences rpo ON rpo.id=$7
   LEFT JOIN random_patrol_days rpd ON rpd.id=rpo.random_patrol_day_id
@@ -57,16 +57,16 @@ async function observationEligibility(c,o){
 }
 
 async function registerSchedule(c,id){
- const row=(await c.query(`SELECT ps.*,s.company_id,COALESCE(co.timezone,'Europe/Athens') AS tz,pp.active AS point_active,
+ const row=(await c.query(`SELECT ps.*,s.company_id,s.status AS site_status,COALESCE(co.timezone,'Europe/Athens') AS tz,pp.active AS point_active,
  r.activated_at AT TIME ZONE COALESCE(co.timezone,'Europe/Athens') ::text AS floor_at,
- md5(jsonb_build_array(s.company_id,ps.site_id,ps.patrol_point_id,ps.schedule_type,ps.active,ps.created_at,ps.start_time,ps.interval_hours,ps.scheduled_date,ps.scheduled_time,co.timezone,pp.active)::text) AS signature
+ md5(jsonb_build_array(s.company_id,s.status,ps.site_id,ps.patrol_point_id,ps.schedule_type,ps.active,ps.created_at,ps.start_time,ps.interval_hours,ps.scheduled_date,ps.scheduled_time,co.timezone,pp.active)::text) AS signature
  FROM patrol_schedules ps JOIN sites s ON s.id=ps.site_id JOIN companies co ON co.id=s.company_id JOIN patrol_points pp ON pp.id=ps.patrol_point_id CROSS JOIN guard_operational_runtime r WHERE ps.id=$1`,[id])).rows[0];
  if(!row){await c.query('UPDATE guard_operational_discovery_jobs SET next_due_at=NULL WHERE schedule_id=$1',[id]);return;}
  await c.query(`INSERT INTO guard_operational_discovery_jobs(schedule_id,company_id,site_id,point_id,signature,next_local_at,next_due_at)
  VALUES($1,$2,$3,$4,$5,$6,CASE WHEN $7 THEN clock_timestamp() ELSE NULL END)
  ON CONFLICT(schedule_id) DO UPDATE SET company_id=EXCLUDED.company_id,site_id=EXCLUDED.site_id,point_id=EXCLUDED.point_id,signature=EXCLUDED.signature,
  next_local_at=EXCLUDED.next_local_at,next_due_at=EXCLUDED.next_due_at
- WHERE guard_operational_discovery_jobs.signature<>EXCLUDED.signature`,[row.id,row.company_id,row.site_id,row.patrol_point_id,row.signature,row.floor_at,row.active&&row.point_active&&((row.schedule_type==='recurring'&&row.interval_hours>0&&row.start_time&&row.created_at)||(row.schedule_type==='manual'&&row.scheduled_date&&row.scheduled_time))?true:false]);
+ WHERE guard_operational_discovery_jobs.signature<>EXCLUDED.signature`,[row.id,row.company_id,row.site_id,row.patrol_point_id,row.signature,row.floor_at,row.site_status!=='archived'&&row.active&&row.point_active&&((row.schedule_type==='recurring'&&row.interval_hours>0&&row.start_time&&row.created_at)||(row.schedule_type==='manual'&&row.scheduled_date&&row.scheduled_time))?true:false]);
 }
 async function insertOccurrence(c,row){
  // The source identity stays compatible with the previously accepted ledger.
@@ -79,7 +79,7 @@ async function insertOccurrence(c,row){
 }
 async function registerRandom(c,id){
  const row=(await c.query(`SELECT rpo.id AS random_occurrence_id,rpo.company_id,rpo.site_id,'random' AS schedule_type,rpd.patrol_point_id,COALESCE(rpd.timezone,'Europe/Athens') AS tz,rpo.scheduled_at::text AS local_at
- FROM random_patrol_occurrences rpo JOIN sites si ON si.id=rpo.site_id AND si.company_id=rpo.company_id JOIN random_patrol_days rpd ON rpd.id=rpo.random_patrol_day_id AND rpd.company_id=rpo.company_id AND rpd.site_id=rpo.site_id WHERE rpo.id=$1`,[id])).rows[0];
+ FROM random_patrol_occurrences rpo JOIN sites si ON si.id=rpo.site_id AND si.company_id=rpo.company_id JOIN random_patrol_days rpd ON rpd.id=rpo.random_patrol_day_id AND rpd.company_id=rpo.company_id AND rpd.site_id=rpo.site_id WHERE rpo.id=$1 AND si.status <> 'archived'`,[id])).rows[0];
  if(row)return insertOccurrence(c,row);
  return {rowCount:0};
 }
@@ -161,7 +161,7 @@ async function schedules(c,budget,work){
    SELECT CASE WHEN schedule_type='recurring' AND interval_hours>0 THEN
     CASE WHEN $3::timestamp IS NULL THEN first_at ELSE $3::timestamp+(interval_hours||' hours')::interval END
     ELSE scheduled_date+scheduled_time END AS at,bounds.* FROM bounds
-  ) UPDATE guard_operational_discovery_jobs j SET next_local_at=COALESCE(n.at,j.next_local_at),next_due_at=CASE WHEN NOT n.active OR n.at IS NULL THEN NULL WHEN n.schedule_type='manual' AND n.at<=NOW() AT TIME ZONE n.tz THEN NULL ELSE GREATEST(clock_timestamp(),n.at AT TIME ZONE n.tz) END,last_discovered_at=clock_timestamp() FROM next n WHERE j.schedule_id=n.id`,[job.schedule_id,job.next_local_at,rows.at(-1)?.local_at||null]);
+  ) UPDATE guard_operational_discovery_jobs j SET next_local_at=COALESCE(n.at,j.next_local_at),next_due_at=CASE WHEN n.site_status='archived' OR NOT n.active OR n.at IS NULL THEN NULL WHEN n.schedule_type='manual' AND n.at<=NOW() AT TIME ZONE n.tz THEN NULL ELSE GREATEST(clock_timestamp(),n.at AT TIME ZONE n.tz) END,last_discovered_at=clock_timestamp() FROM next n WHERE j.schedule_id=n.id`,[job.schedule_id,job.next_local_at,rows.at(-1)?.local_at||null]);
   await c.query('COMMIT');remaining-=Math.max(1,rows.length);work.scheduleJobs++;
  }catch(e){await c.query('ROLLBACK');throw e;}}
 }
