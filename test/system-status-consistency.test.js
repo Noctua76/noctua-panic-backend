@@ -151,9 +151,9 @@ test("Shift Delay event instants use canonical NOW without Athens conversion", (
   const processEnd = serverSource.indexOf("webpush.setVapidDetails", processStart);
   const detectStart = serverSource.indexOf("async function detectShiftDelayEvents");
   const detectEnd = serverSource.indexOf("function startShiftDelayMonitor", detectStart);
-  const relevantSource = `${serverSource.slice(processStart, processEnd)}\n${serverSource.slice(detectStart, detectEnd)}`;
+  const relevantSource = `${serverSource.slice(processStart, processEnd)}\n${serverSource.slice(detectStart, detectEnd)}\n${fs.readFileSync(path.join(__dirname, "../notifications/email-notifications.js"), "utf8")}`;
 
-  assert.match(relevantSource, /email_sent_at = NOW\(\)/);
+  assert.match(relevantSource, /email_sent_at=CASE WHEN x\.status='sent' THEN NOW\(\)/);
   assert.doesNotMatch(relevantSource, /email_sent_at\s*=\s*\(NOW\(\) AT TIME ZONE/);
   assert.doesNotMatch(relevantSource, /updated_at\s*=\s*\(NOW\(\) AT TIME ZONE/);
 });

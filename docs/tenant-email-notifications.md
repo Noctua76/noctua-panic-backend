@@ -1,0 +1,42 @@
+# Tenant-scoped email correction
+
+Starting main: `091bf51946f229181cd016a9c61d9347193f4a0e`.
+Branch: `fix/tenant-scoped-email-notifications`. Review only; no merge/deployment authorized.
+
+## Trusted sources
+
+| Type | Authoritative source | Content / time basis |
+|---|---|---|
+| SHIFT_DELAY | operational_events → scheduled_shifts (matching site) → sites → companies | Assigned guard through guards with matching site; wall-clock scheduled start/end retained, company timezone labelled, threshold unchanged at 15 minutes. |
+| TEST_ALERT | Existing authenticated `/alerts/test` effective_company_id → existing `test_alert` summary row | Source and creation instant from server; naive alert_events timestamp uses existing database UTC basis then company timezone. |
+| PANIC_ALERT | Existing requireGuardAuth → guard/session/site → incident → company | Only the server-generated Panic marker is captured. Incident/site company agreement required. Bound guard session supplies scheduled start/end; absent/invalid session is Unknown. Existing incident trigger_time UTC basis converted to company timezone. GPS/address only from the authorized incident row. |
+
+No company selector is accepted from a request body. No new HTTP endpoint, Settings control, permission, delivery integration or request is added. Phone recipients still resolve exclusively through the existing phone dispatcher; email never reads alert_recipients.
+
+## Internal policy
+
+Default roles are exactly company_administrator, operations_manager and supervisor with matching company, status='active', access_mode='standard' and a valid primary address. Explicit include_user may add a same-company user, or one particular System Owner for one particular company. Cross-company non-owner additions are rejected. Exclusions override inclusion. Inactive/read-only users always fail the gates. Secondary addresses require secondary_user or secondary_role; that action does not itself include a user. System Owner secondary access must be user-specific. Every non-expiring System Owner exception requires tenant_type='demo', checked at insertion and again during resolution. Customer diagnostic access requires expiration.
+
+Policies retain original reason/creator/activation/expiration. Updates may only revoke once with actor/time/reason; deletion and editing are rejected. The database verifies the internal actor is an active standard System Owner. No API permits company administrators to manage exceptions. Direct privileged database operators remain within the existing trusted database boundary; this change does not claim to constrain a PostgreSQL superuser.
+
+`internal/prepare-demo-email-exception.sql` is an unexecuted preparation procedure. Real company/user/creator IDs must be inspected and verified before supplying them. It checks the exact Demo name and type, checks for other-company active inclusions, and ends with ROLLBACK. It is not a migration or activation script. It enables primary only for the three scopes; there is no production seed.
+
+## Capture, persistence and dispatch
+
+The one additive migration creates three internal tables: notification_email_exceptions, notification_email_sources and notification_email_deliveries, plus supporting indexes/functions/triggers. Transactional inserts capture newly created Panic incidents and Test summary rows; newly created SHIFT_DELAY events are captured similarly. No historical Panic/Test backfill is performed. Existing pending open SHIFT_DELAY rows retain bounded discovery through the existing monitor. No 15-minute detector, event uniqueness, schedule, incident insert values or provider phone logic changes.
+
+The independent worker prepares up to 50 sources and processes up to 100 deliveries, with a 20-second cycle budget and 10-second provider timeout. PANIC sources and deliveries have priority. Policy is checked both on preparation and immediately before the request. A kick arriving during a running cycle requests another cycle. Database row locks with SKIP LOCKED and unique constraints coordinate concurrent workers. Indexes support pending-source and due-delivery work; the legacy shift status update is bounded to 100 unfinished sources. The worker starts after migrations, runs independently of the Dashboard, and resumes persisted work after restart.
+
+Normalized destinations are deduplicated case-insensitively across users and primary/secondary addresses for each source. A shared address belongs to the first eligible user by stable user ID. One Postmark HTTP request contains one mailbox in To and no Cc/Bcc. The primary key constraint required by the task includes company/type/source/user/email; an additional company/type/source/email unique constraint prevents duplicate shared-mailbox delivery. Attempts and safe outcomes are persisted per address. The results() service reader is explicitly company/type/source scoped and returns per-recipient result, attempt count, provider ID and safe error code; no new public delivery-history API is introduced.
+
+## Failure isolation and honest idempotency
+
+Email is never awaited by `/alert` or `/alerts/test`. The durable source exists before the async kick. Questionnaire enqueue occurs before the independently protected phone-dispatch await. Notification exceptions after successful incident creation return a notification-delivery failure object with the existing successful incident response instead of reporting incident-processing failure. Existing phone requests and arguments are unchanged. Test response adds queued email/source reference without changing existing result fields. Email status is distinct from physical inbox delivery: sent means provider acceptance only.
+
+Postmark does **not** support idempotency keys (official source: https://postmarkapp.com/support/article/what-is-an-idempotency-key). A strict exactly-once remote-send guarantee is therefore impossible across an HTTP/DB crash boundary. The ledger commits sending before the request. An explicit HTTP 429 rejection is retried after five minutes, at most five attempts. Provider rejections including quota/auth/configuration failures are terminal. Network timeouts, malformed/ambiguous responses and interrupted sending rows become unknown and are never automatically resent; an operator must reconcile them with Postmark before any separately authorized action. This favors avoiding duplicate alerts over an unsupported delivery guarantee. Submitted message IDs are retained; tokens, raw provider responses and sensitive payloads are not logged or persisted in audit error fields.
+
+Quota exhaustion is not bypassed. All tests inject mocked fetch/provider implementations. No live Postmark, SMS, Voice, Push, Panic or OpenAI call is authorized or used.
+
+## Release dependency (not executed)
+
+Review and accept the exact PR; verify protected backup/schema readiness under the existing release process; apply the additive migration before activating this Backend. No Dashboard or Guard deployment, operational threshold change, new company setting or provider credential modification is required. Do not execute the prepared Demo exception until the actual records have been independently verified and separately authorized. No new paid infrastructure.
