@@ -5031,7 +5031,7 @@ LEFT JOIN guard_sessions gs
   AND EXISTS (
     SELECT 1
     FROM guards operational_guard
-    JOIN sites assigned_site ON assigned_site.id=operational_guard.site_id AND assigned_site.status <> 'archived'
+    JOIN sites assigned_site ON assigned_site.id=operational_guard.site_id AND assigned_site.company_id=s.company_id AND assigned_site.status <> 'archived'
     WHERE operational_guard.id = gs.guard_id
       AND operational_guard.access_mode = 'standard'
   )
@@ -5079,6 +5079,7 @@ app.get("/dashboard/metrics", requireAuth, async (req, res) => {
 FROM guard_sessions gs
 INNER JOIN guards g ON g.id = gs.guard_id
 INNER JOIN sites s ON s.id = gs.site_id
+INNER JOIN sites current_assignment ON current_assignment.id=g.site_id AND current_assignment.company_id=s.company_id AND current_assignment.status <> 'archived'
 WHERE gs.logout_time IS NULL
   AND g.access_mode = 'standard'
   AND (
@@ -6081,6 +6082,7 @@ s.coverage_type,
           AND EXISTS (
   SELECT 1
   FROM guards operational_guard
+  JOIN sites current_assignment ON current_assignment.id=operational_guard.site_id AND current_assignment.company_id=s.company_id AND current_assignment.status <> 'archived'
   WHERE operational_guard.id = gs3.guard_id
     AND operational_guard.access_mode = 'standard'
 )
@@ -6108,6 +6110,7 @@ CASE
       AND EXISTS (
   SELECT 1
   FROM guards operational_guard
+  JOIN sites current_assignment ON current_assignment.id=operational_guard.site_id AND current_assignment.company_id=s.company_id AND current_assignment.status <> 'archived'
   WHERE operational_guard.id = gs3.guard_id
     AND operational_guard.access_mode = 'standard'
 )
@@ -6130,6 +6133,7 @@ CASE
       AND EXISTS (
   SELECT 1
   FROM guards operational_guard
+  JOIN sites current_assignment ON current_assignment.id=operational_guard.site_id AND current_assignment.company_id=s.company_id AND current_assignment.status <> 'archived'
   WHERE operational_guard.id = gs3.guard_id
     AND operational_guard.access_mode = 'standard'
 )
@@ -6153,6 +6157,7 @@ END AS status_class
            > (NOW() AT TIME ZONE 'Europe/Athens')
       )
       AND g.access_mode = 'standard'
+      AND EXISTS(SELECT 1 FROM sites current_assignment WHERE current_assignment.id=g.site_id AND current_assignment.company_id=s.company_id AND current_assignment.status <> 'archived')
     ORDER BY gs.login_time DESC
     LIMIT 1
   ) active_guard ON true
@@ -8576,6 +8581,7 @@ END AS display_status
   WHERE gs.site_id = s.id
     AND gs.logout_time IS NULL
     AND g.access_mode = 'standard'
+    AND EXISTS(SELECT 1 FROM sites current_assignment WHERE current_assignment.id=g.site_id AND current_assignment.company_id=s.company_id AND current_assignment.status <> 'archived')
   ORDER BY gs.login_time DESC
   LIMIT 1
 ) gs ON true
@@ -10534,7 +10540,9 @@ async function sendPushNotificationToGuard({
       ON gs.id = ps.session_id
       AND gs.guard_id = ps.guard_id
       AND gs.site_id = ps.site_id
-    JOIN sites s ON s.id = ps.site_id
+    JOIN sites s ON s.id = ps.site_id AND s.status <> 'archived'
+    JOIN guards current_guard ON current_guard.id=ps.guard_id
+    JOIN sites current_assignment ON current_assignment.id=current_guard.site_id AND current_assignment.company_id=s.company_id AND current_assignment.status <> 'archived'
     JOIN companies c
       ON c.id = s.company_id
       AND c.status IN ('active', 'pilot')
@@ -10772,6 +10780,7 @@ LEFT JOIN companies c
 WHERE gs.logout_time IS NULL
   AND g.access_mode = 'standard'
   AND c.status IN ('active', 'pilot') AND s.status <> 'archived'
+  AND EXISTS(SELECT 1 FROM sites current_assignment WHERE current_assignment.id=g.site_id AND current_assignment.company_id=s.company_id AND current_assignment.status <> 'archived')
   AND (
     gs.scheduled_shift_end IS NULL
     OR gs.scheduled_shift_end + INTERVAL '15 minutes'

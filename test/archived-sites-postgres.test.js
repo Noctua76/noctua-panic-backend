@@ -37,6 +37,18 @@ test('archived sites: production-schema lifecycle, live readers, write races and
    if(endpoint==='/incidents/site-monitoring'){assert.deepEqual(Array.from(res.body.cards,c=>Number(c.siteId)),[1,2]);assert.equal(res.body.open_incident_counts.active,2);assert.equal(res.body.open_incident_counts.in_progress,1);}
    if(endpoint==='/guards/active'){assert.deepEqual(res.body.guards.map(r=>r.site_id),[1,2]);assert.deepEqual(res.body.operational_exclusions.site_ids,[3]);}
   }
+  await q("INSERT INTO push_subscriptions(guard_id,session_id,site_id,endpoint,p256dh,auth,active) VALUES(1,1,1,'https://push.example.invalid/archive-test','SYNTHETIC','SYNTHETIC',true)");
+  await q('UPDATE guards SET site_id=3 WHERE id=1');
+  for(const endpoint of ['/sites','/guards/active','/guards/live-locations','/incidents/site-monitoring','/dashboard/metrics']){
+   const res=response();await handler(endpoint,pool)(req,res);assert.equal(res.statusCode,200,endpoint+JSON.stringify(res.body));
+   assert.ok(!JSON.stringify(res.body).includes('Synthetic guard 1'),endpoint+' must not revive a guard reassigned to an archived site');
+   if(endpoint==='/sites')assert.equal(res.body.sites.find(s=>s.id===1).on_duty,0);
+   if(endpoint==='/dashboard/metrics')assert.equal(res.body.guardsOnDuty,0);
+  }
+  const pushStart=source.indexOf('async function sendPushNotificationToGuard'),pushEnd=source.indexOf('async function sendPatrolReminderPushIfNeeded',pushStart);let providerCalls=0;
+  const ctx={pool,console,webpush:{sendNotification:async()=>{providerCalls++;}},systemStatusService:{recordTenantPush:async()=>{}}};vm.runInNewContext(source.slice(pushStart,pushEnd)+'\nthis.send=sendPushNotificationToGuard',ctx);
+  assert.equal((await ctx.send({guardId:1,sessionId:1,siteId:1,payload:{title:'Synthetic only'}})).status,'no_subscriptions');assert.equal(providerCalls,0);
+  await q('UPDATE guards SET site_id=1 WHERE id=1');
   assert.deepEqual(await readOpenIncidentCounts(pool,1),{active:2,in_progress:1});
   assert.deepEqual(await readOpenIncidentCounts(pool,2),{active:1,in_progress:0});
  });

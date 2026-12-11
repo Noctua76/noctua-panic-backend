@@ -547,6 +547,7 @@ function createSystemStatusService({ pool, env = process.env, fetchImpl = fetch,
           FROM guard_sessions gs
           JOIN guards g ON g.id = gs.guard_id
           JOIN sites s ON s.id = gs.site_id
+          JOIN sites current_assignment ON current_assignment.id=g.site_id AND current_assignment.company_id=s.company_id AND current_assignment.status <> 'archived'
           WHERE s.company_id = $1 AND s.status = 'active' AND gs.logout_time IS NULL AND g.access_mode = 'standard'
             AND (gs.scheduled_shift_end IS NULL OR gs.scheduled_shift_end + INTERVAL '15 minutes' > (NOW() AT TIME ZONE COALESCE((SELECT timezone FROM companies WHERE id = $1), 'Europe/Athens')))
             AND gs.last_heartbeat > NOW() - INTERVAL '90 seconds'
