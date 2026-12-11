@@ -10888,8 +10888,14 @@ ORDER BY
         FROM random_patrol_occurrences rpo
         INNER JOIN random_patrol_days rpd ON rpd.id = rpo.random_patrol_day_id
         INNER JOIN patrol_points pp ON pp.id = rpo.patrol_point_id AND pp.active = TRUE
-        INNER JOIN companies c ON c.id = rpo.company_id AND c.status IN ('active', 'pilot') AND s.status <> 'archived'
-        WHERE rpd.local_date = (NOW() AT TIME ZONE rpd.timezone)::date
+        INNER JOIN sites s
+          ON s.id = rpo.site_id
+          AND s.company_id = rpo.company_id
+        INNER JOIN companies c
+          ON c.id = rpo.company_id
+          AND c.status IN ('active', 'pilot')
+        WHERE s.status <> 'archived'
+          AND rpd.local_date = (NOW() AT TIME ZONE rpd.timezone)::date
           AND is_company_operational_at(rpo.company_id, rpo.scheduled_at, rpd.timezone)
       ),
 
