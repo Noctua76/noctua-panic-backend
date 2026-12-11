@@ -22,6 +22,8 @@ function routes(pool, ai = async () => 'summary', Clock = Date, nativeRenderer =
   const requireGuardAuth = () => {}, requireAuth = () => {};
   const sandbox = {
     INCIDENT_RULES: require("../operational-rules").INCIDENT_RULES,
+    emailNotifications: {kick() {}}, // isolated harness: never invoke a live provider
+    isolateIncidentNotifications: require("../notifications/email-notifications").isolateIncidentNotifications,
     process: { env: { PORT: '8080' } },
     questionnaireRuntime: { enabled:false,captureColumns:'',captureValues:'',enqueue() {} },
     app: Object.fromEntries(['get','post'].map(method => [method, (route, auth, handler) => {

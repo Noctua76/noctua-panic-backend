@@ -28,6 +28,8 @@ const { runMigrations } = require("./database/run-migrations");
 const { createCorsOptions } = require("./security/cors-policy");
 const { createAuthProtection } = require("./security/auth-protection");
 const { createAlertDispatcher } = require("./notifications/alert-dispatch");
+const { createEmailNotificationService, isolateIncidentNotifications } = require("./notifications/email-notifications");
+const emailNotifications = createEmailNotificationService({pool});
 const { createTestAlertResultReader } = require("./notifications/alert-result-reader");
 const {
   attachCorrectionsToRows,
@@ -134,220 +136,22 @@ async function ensurePatrolOccurrenceIntegrity() {
 // SHIFT DELAY EMAILS
 // ================================
 
-async function getShiftDelayEmailRecipients(companyId) {
-  const result = await pool.query(
-    `
-    SELECT
-      id,
-      full_name,
-      email,
-      secondary_email
-    FROM users
-WHERE company_id = $1
-AND role IN ('supervisor', 'system_owner')
-AND status = 'active'
-AND access_mode = 'standard'
-      AND (
-  NULLIF(BTRIM(email), '') IS NOT NULL
-  OR NULLIF(BTRIM(secondary_email), '') IS NOT NULL
-)
-    ORDER BY id ASC
-    `,
-    [companyId]
-  );
-
-  return result.rows;
-}
-
-async function sendShiftDelayEmail(event) {
-  const recipients = await getShiftDelayEmailRecipients(event.company_id);
-  const companyTimezone = await getCompanyTimezone(event.company_id);
-
-  if (recipients.length === 0) {
-    throw new Error(
-      `No active supervisor email found for company ${event.company_id}`
-    );
-  }
-
-  const recipientEmails = [
-    ...new Set(
-      recipients
-        .flatMap((recipient) => [
-          recipient.email,
-          recipient.secondary_email,
-        ])
-        .map((email) => email?.trim())
-        .filter(Boolean)
-    ),
-  ];
-
-  
-  const scheduledStart = event.scheduled_start;
-  const alertThreshold = event.alert_threshold;
-
-  const subject = `[Aegis Link] Shift Delay – ${event.site_name}`;
-
-  const text = [
-    "AEGIS LINK – SHIFT DELAY ALERT",
-    "",
-    `Site: ${event.site_name}`,
-    `Location: ${event.site_location || "-"}`,
-    `Shift: ${event.shift_label}`,
-    `Scheduled Start: ${scheduledStart}`,
-    `Alert Threshold: ${alertThreshold}`,
-    "",
-    "No guard login was detected within the permitted delay threshold.",
-    "",
-    `Operational Event ID: ${event.id}`,
-  ].join("\n");
-
-  const postmarkToken = process.env.POSTMARK_SERVER_TOKEN;
-
-  if (!postmarkToken) {
-    throw new Error("POSTMARK_SERVER_TOKEN is not configured");
-  }
-
-  const response = await fetch("https://api.postmarkapp.com/email", {
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      "X-Postmark-Server-Token": postmarkToken,
-    },
-    body: JSON.stringify({
-      From: process.env.SMTP_FROM || "info@eliaskalyvas.gr",
-      To: recipientEmails.join(","),
-      Subject: subject,
-      TextBody: text,
-      MessageStream: "outbound",
-    }),
-  });
-
-  const result = await response.json();
-
-  if (!response.ok || result.ErrorCode !== 0) {
-    throw new Error(
-      `Postmark API error ${result.ErrorCode ?? response.status}: ${
-        result.Message || "Unknown Postmark error"
-      }`
-    );
-  }
-
-  return {
-    recipients: recipientEmails,
-    messageId: result.MessageID || null,
-  };
-}
-
+// Existing monitor keeps discovering the same pending, open SHIFT_DELAY events.
+// Recipient resolution, per-address delivery and retry audit live in the shared service.
 async function processPendingShiftDelayEmails() {
-  const pendingResult = await pool.query(`
-    SELECT
-      oe.id,
-      oe.site_id,
-      oe.scheduled_shift_id,
-      oe.email_status,
-
-      ss.shift_label,
-to_char(ss.scheduled_start, 'DD/MM/YY, HH24:MI') AS scheduled_start,
-to_char(
-    ss.scheduled_start + INTERVAL '15 minutes',
-    'DD/MM/YY, HH24:MI'
-) AS alert_threshold,
-
-      s.company_id,
-      s.name AS site_name,
-      s.location AS site_location
-
+  await pool.query(`
+    INSERT INTO notification_email_sources(company_id,notification_type,source_id)
+    SELECT c.id,'SHIFT_DELAY',oe.id
     FROM operational_events oe
-
-    JOIN scheduled_shifts ss
-      ON ss.id = oe.scheduled_shift_id
-
-    JOIN sites s
-      ON s.id = oe.site_id
-
-    JOIN companies c
-      ON c.id = s.company_id
-      AND c.status IN ('active', 'pilot')
-
-    LEFT JOIN LATERAL (
-      SELECT inactive.ended_at AS changed_at
-      FROM company_inactive_intervals inactive
-      WHERE inactive.company_id = c.id
-        AND inactive.ended_at IS NOT NULL
-      ORDER BY inactive.ended_at DESC
-      LIMIT 1
-    ) resumed ON TRUE
-
-    WHERE oe.event_type = 'SHIFT_DELAY'
-      AND oe.event_status = 'open'
-      AND oe.email_status = 'pending'
-      AND ss.scheduled_end > (NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))
-      AND (
-        resumed.changed_at IS NULL
-        OR ss.scheduled_start >= (
-          resumed.changed_at AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens')
-        )
-      )
-
-    ORDER BY oe.detected_at ASC
+    JOIN scheduled_shifts ss ON ss.id=oe.scheduled_shift_id AND ss.site_id=oe.site_id
+    JOIN sites s ON s.id=ss.site_id
+    JOIN companies c ON c.id=s.company_id AND c.status IN ('active', 'pilot')
+    WHERE oe.event_type='SHIFT_DELAY' AND oe.event_status='open' AND oe.email_status='pending'
+      AND ss.scheduled_end>(NOW() AT TIME ZONE COALESCE(c.timezone,'Europe/Athens'))
+      AND NOT EXISTS(SELECT 1 FROM notification_email_sources es WHERE es.company_id=c.id AND es.notification_type='SHIFT_DELAY' AND es.source_id=oe.id)
+    ORDER BY oe.detected_at LIMIT 100 ON CONFLICT DO NOTHING
   `);
-
-  for (const event of pendingResult.rows) {
-    const claimResult = await pool.query(
-      `
-      UPDATE operational_events
-      SET
-        email_status = 'processing',
-        updated_at = NOW()
-      WHERE id = $1
-        AND email_status = 'pending'
-      RETURNING id
-      `,
-      [event.id]
-    );
-
-    if (claimResult.rows.length === 0) {
-      continue;
-    }
-
-    try {
-      console.log("SHIFT DELAY EVENT:");
-console.log("BACKEND_SERVER_JS_DIAG_001");
-
-const emailResult = await sendShiftDelayEmail(event);
-
-      await pool.query(
-        `
-        UPDATE operational_events
-        SET
-          email_status = 'sent',
-          email_recipient = $1,
-          email_sent_at = NOW(),
-          email_error = NULL,
-          updated_at = NOW()
-        WHERE id = $2
-        `,
-        [emailResult.recipients.join(", "), event.id]
-      );
-
-      console.log("BACKEND_SERVER_JS_DIAG_002");
-    } catch (err) {
-      await pool.query(
-        `
-        UPDATE operational_events
-        SET
-          email_status = 'failed',
-          email_error = $1,
-          updated_at = NOW()
-        WHERE id = $2
-        `,
-        [err.message, event.id]
-      );
-
-      console.error("BACKEND_SERVER_JS_DIAG_003", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
-    }
-  }
+  emailNotifications.kick();
 }
 
 webpush.setVapidDetails(
@@ -370,6 +174,7 @@ const alertDispatcher = createAlertDispatcher({
   env: process.env,
   fetchImpl: fetch,
   voiceClient: vonageVoice,
+  onTestReserved: () => emailNotifications.kick(),
 });
 
 
@@ -8025,6 +7830,7 @@ app.post("/alerts/test", requireAuth, async (req, res) => {
 
     return res.json({
       status: "ok",
+      email: {status: "queued", source_event_id: result.test_id},
       message: "Test alert dispatch completed",
       result,
     });
@@ -8395,7 +8201,9 @@ const {
       throw new Error("Authenticated site was not found for incident creation");
     }
 
-    const dispatchResult = await alertDispatcher.dispatchAlertNotifications({
+    questionnaireRuntime.enqueue(incident.id);
+    emailNotifications.kick();
+    const dispatchResult = await isolateIncidentNotifications(() => alertDispatcher.dispatchAlertNotifications({
       mode: "incident",
       source: source || "webapp",
       companyId,
@@ -8403,15 +8211,14 @@ const {
       incident_id: incident.id,
       site_id: siteId,
       guard_id: guardId,
-    });
-
-    questionnaireRuntime.enqueue(incident.id);
+    }));
 
     return res.json({
       status: 'ok',
       message: 'Alert received, incident created, notification attempts processed',
       incident: incidentResult.rows[0],
       dispatch: dispatchResult,
+      email: {status: 'queued', source_event_id: incident.id},
       recipients: [
         ...new Set([
           ...dispatchResult.notifications.sms.map((item) => item.phone),
@@ -14871,6 +14678,7 @@ async function startBackend() {
 
   startScheduledShiftGenerator();
   startShiftDelayMonitor();
+  emailNotifications.start();
   systemStatusService.startMonitor();
   guardOperationalService.start();
 
