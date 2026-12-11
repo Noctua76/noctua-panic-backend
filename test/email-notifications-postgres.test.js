@@ -180,7 +180,7 @@ test('real PostgreSQL: tenant email policy, capture, delivery and idempotency',{
   assert.equal((await q("SELECT * FROM notification_email_sources WHERE notification_type='TEST_ALERT'")).length,1);
   assert.equal((await q('SELECT * FROM notification_email_deliveries')).length,3);
  }));
- await t.test('email failure leaves phone results unchanged; in-flight canonical replay on restart never repeats providers',()=>isolated(async({pool,q,event})=>{
+ await t.test('email failure leaves phone results unchanged; in-flight canonical replay on restart never repeats providers',()=>isolated(async({pool,q,event,local})=>{
   const {createAlertDispatcher}=require('../notifications/alert-dispatch');
   await q("INSERT INTO alert_recipients(company_id,full_name,phone,sms_enabled,voice_enabled,active) VALUES(1,'Synthetic phone','+3010000001',true,true,true)");
   let id,release,started;const began=new Promise(resolve=>started=resolve),held=new Promise(resolve=>release=resolve);let phoneCalls=0;
@@ -192,6 +192,17 @@ test('real PostgreSQL: tenant email policy, capture, delivery and idempotency',{
   const restart=createAlertDispatcher({pool,env:{},voiceClient:{voice:{}}});
   restart.provider.sendSms=restart.provider.startVoiceCall=()=>assert.fail('No automatic replay of uncertain phone attempts');
   const replay=await restart.dispatchAlertNotifications({mode:'test',companyId:1,source:'Dashboard Settings',message:'synthetic',test_id:id});assert.equal(replay.status,'processing');assert.equal(replay.test_id,id);
+  const childScript=`const assert=require('node:assert/strict');const{Pool}=require('pg');const{createAlertDispatcher}=require('./notifications/alert-dispatch');
+    const p=new Pool({connectionString:process.env.AEGIS_CANONICAL_TEST_URL});let calls=0;
+    const d=createAlertDispatcher({pool:p,env:{},voiceClient:{voice:{}}});d.provider.sendSms=d.provider.startVoiceCall=()=>{calls++;throw Error('MUST_NOT_CALL');};
+    (async()=>{try{const id=Number(process.argv[1]);const r=await d.dispatchAlertNotifications({mode:'test',companyId:1,source:'Dashboard Settings',message:'synthetic',test_id:id});
+      assert.equal(r.test_id,id);assert.equal(r.status,'processing');assert.equal(calls,0);
+      assert.equal((await p.query("SELECT id FROM alert_events WHERE event_type='test_alert'")).rows.length,1);
+      assert.equal((await p.query("SELECT source_id FROM notification_email_sources WHERE notification_type='TEST_ALERT'")).rows.length,1);
+      console.log(JSON.stringify({freshNodeProcess:true,testId:id,phoneCalls:calls,canonicalRows:1,emailSources:1}));}finally{await p.end();}})().catch(()=>process.exitCode=1);`;
+  const child=JSON.parse(require('node:child_process').execFileSync(process.execPath,['-e',childScript,String(id)],{
+    cwd:path.join(__dirname,'..'),env:{...process.env,AEGIS_CANONICAL_TEST_URL:local.toString()},encoding:'utf8',timeout:15000}).trim());
+  assert.equal(child.freshNodeProcess,true);assert.equal(child.testId,id);console.log('CANONICAL_TEST_RESTART_EVIDENCE',JSON.stringify(child));
   const failingEmail=createEmailNotificationService({pool,env:{},fetchImpl:()=>assert.fail('No live delivery')});
   await failingEmail.run();assert.equal((await q("SELECT * FROM notification_email_deliveries WHERE status='failed'")).length,3);
   release();const result=await first;assert.equal(result.status,'completed');assert.equal(result.sms.submitted,1);assert.equal(result.voice.submitted,1);
