@@ -23,14 +23,14 @@ test('complete production schema: migration, runtime, reassignment, missing owne
  const before=await catalog();
   const assertSourceCatalog=async()=>{
    const actual=await catalog();
-   // Exact additions from the requirement-history migration; preserve every existing contract.
-   const expectedTriggers=['site_analytics_guard_requirement_insert_delete','site_analytics_guard_requirement_update','site_analytics_site_requirement_insert','site_analytics_site_requirement_update','site_analytics_requirement_immutable'].sort();
-   const expectedFunctions=['site_analytics_record_requirement(integer)','site_analytics_site_requirement_change()','site_analytics_guard_requirement_change()','site_analytics_requirement_immutable()'].sort();
+   // Exact additive requirement-history and internal-email additions; preserve every existing contract.
+   const expectedTriggers=['site_analytics_guard_requirement_insert_delete','site_analytics_guard_requirement_update','site_analytics_site_requirement_insert','site_analytics_site_requirement_update','site_analytics_requirement_immutable','notification_email_exception_guard','notification_email_capture_shift','notification_email_capture_panic','notification_email_capture_test'].sort();
+   const expectedFunctions=['site_analytics_record_requirement(integer)','site_analytics_site_requirement_change()','site_analytics_guard_requirement_change()','site_analytics_requirement_immutable()','notification_email_exception_guard()','notification_email_capture()'].sort();
    const newTriggers=actual.triggers.filter(r=>expectedTriggers.includes(r.tgname));
    const newFunctions=actual.functions.filter(r=>expectedFunctions.includes(r.signature));
    assert.deepEqual(newTriggers.map(r=>r.tgname).sort(),expectedTriggers);
    assert.deepEqual(newFunctions.map(r=>r.signature).sort(),expectedFunctions);
-   assert.deepEqual(newTriggers.map(r=>r.table_name+':'+r.tgname).sort(),['guards:site_analytics_guard_requirement_insert_delete','guards:site_analytics_guard_requirement_update','sites:site_analytics_site_requirement_insert','sites:site_analytics_site_requirement_update','site_analytics_requirement_history:site_analytics_requirement_immutable'].sort());
+   assert.deepEqual(newTriggers.map(r=>r.table_name+':'+r.tgname).sort(),['guards:site_analytics_guard_requirement_insert_delete','guards:site_analytics_guard_requirement_update','sites:site_analytics_site_requirement_insert','sites:site_analytics_site_requirement_update','site_analytics_requirement_history:site_analytics_requirement_immutable','notification_email_exceptions:notification_email_exception_guard','operational_events:notification_email_capture_shift','incidents:notification_email_capture_panic','alert_events:notification_email_capture_test'].sort());
    assert.deepEqual({...actual,triggers:actual.triggers.filter(r=>!expectedTriggers.includes(r.tgname)),functions:actual.functions.filter(r=>!expectedFunctions.includes(r.signature))},before);
   };assert.equal(before.columns.filter(c=>c.table_name==='guards'&&c.column_name==='company_id').length,0);assert.equal(before.columns.find(c=>c.table_name==='patrol_schedules'&&c.column_name==='created_at').data_type,'timestamp without time zone');
  await t.test('entire approved migration runner succeeds on exact schema, all existing source contracts remain unchanged',async()=>{
