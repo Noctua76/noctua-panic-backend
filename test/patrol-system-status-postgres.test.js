@@ -21,7 +21,8 @@ test("System Status counts all patrol types at +2h and excludes inactive manual 
       );
       CREATE TABLE sites (
         id INTEGER PRIMARY KEY,
-        company_id INTEGER NOT NULL
+        company_id INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active'
       );
       CREATE TABLE patrol_schedules (
         id INTEGER PRIMARY KEY,
@@ -81,7 +82,7 @@ test("System Status counts all patrol types at +2h and excludes inactive manual 
       INSERT INTO companies VALUES
         (1, 'Europe/Athens'),
         (2, 'Europe/Athens');
-      INSERT INTO sites VALUES (10, 1), (20, 2);
+      INSERT INTO sites(id,company_id) VALUES (10, 1), (20, 2);
 
       INSERT INTO patrol_schedules
         (id, site_id, schedule_type, active, start_time, interval_hours, created_at)
