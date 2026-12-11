@@ -15,7 +15,7 @@ const RECIPIENTS_SQL=`
   AND (u.role<>'system_owner' OR c.tenant_type='demo' OR e.expires_at IS NOT NULL)) AS secondary_enabled
  FROM users u JOIN companies c ON c.id=$1 AND c.status IN ('active','pilot')
  WHERE u.status='active' AND u.access_mode='standard' AND NULLIF(BTRIM(u.email),'') IS NOT NULL
- AND ((u.company_id=$1 AND u.role=ANY($3::text[])) OR EXISTS(
+ AND ((u.company_id=$1 AND (u.role=ANY($3::text[]) OR (u.role='system_owner' AND c.tenant_type='demo'))) OR EXISTS(
   SELECT 1 FROM notification_email_exceptions e WHERE e.company_id=$1 AND e.notification_type=$2 AND e.action='include_user' AND e.user_id=u.id
   AND e.revoked_at IS NULL AND e.activates_at<=NOW() AND (e.expires_at IS NULL OR e.expires_at>NOW())
   AND ((u.company_id=$1 AND u.role<>'system_owner') OR (u.role='system_owner' AND (c.tenant_type='demo' OR e.expires_at IS NOT NULL)))))

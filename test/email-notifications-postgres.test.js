@@ -19,13 +19,13 @@ async function isolated(fn){
  INSERT INTO guards(id,full_name,username,site_id) VALUES(1,'Demo Guard','demo-guard',1),(2,'Customer Guard','customer-guard',2);
  INSERT INTO scheduled_shifts(id,site_id,guard_id,scheduled_start,scheduled_end,shift_label) VALUES(1,1,1,(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '1 hour',(NOW() AT TIME ZONE 'Europe/Athens')+INTERVAL '7 hours','Evening'),(2,2,2,(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '1 hour',(NOW() AT TIME ZONE 'Europe/Athens')+INTERVAL '7 hours','Other');
  INSERT INTO guard_sessions(id,guard_id,site_id,login_time,scheduled_shift_start,scheduled_shift_end) SELECT 1,1,1,scheduled_start,scheduled_start,scheduled_end FROM scheduled_shifts WHERE id=1;`);
- const user=async(id,role='supervisor',company=1,extra={})=>q(`INSERT INTO users(id,full_name,username,password_hash,company_id,role,status,access_mode,email,secondary_email) VALUES($1,$2,$2,'SYNTHETIC',$3,$4,$5,$6,$7,$8)`,[id,'Synthetic User '+id,company,role,extra.status||'active',extra.mode||'standard',extra.email||`user${id}@example.invalid`,extra.secondary||`second${id}@example.invalid`]);
+ const user=async(id,role='supervisor',company=1,extra={})=>q(`INSERT INTO users(id,full_name,username,password_hash,company_id,role,status,access_mode,email,secondary_email) VALUES($1,$2,$2,'SYNTHETIC',$3,$4,$5,$6,$7,$8)`,[id,extra.name||'Synthetic User '+id,company,role,extra.status||'active',extra.mode||'standard',extra.email||`user${id}@example.invalid`,extra.secondary||`second${id}@example.invalid`]);
  await user(1,'company_administrator');await user(2,'operations_manager');await user(3);await user(4,'supervisor',1,{status:'Inactive'});await user(5,'supervisor',1,{mode:'read_only'});await user(6,'system_owner',2);await user(7,'supervisor',2);
  const exception=async({company=1,type='SHIFT_DELAY',action='include_user',uid=6,role=null,expires=null,activates=null}={})=>(await q(`INSERT INTO notification_email_exceptions(company_id,notification_type,action,user_id,role,reason,created_by,expires_at,activates_at) VALUES($1,$2,$3,$4,$5,'Synthetic policy reason',6,$6,COALESCE($7::timestamptz,NOW())) RETURNING id`,[company,type,action,uid,role,expires,activates]))[0].id;
  const event=async(type,id=1,company=1)=>{
  if(type==='SHIFT_DELAY')await q(`INSERT INTO operational_events(id,site_id,scheduled_shift_id,event_type,event_status,severity,title,description,email_status) VALUES($1,$2,$2,'SHIFT_DELAY','open','high','Synthetic','Synthetic','pending')`,[id,company]);
  else if(type==='TEST_ALERT')await q(`INSERT INTO alert_events(id,event_type,mode,company_id,source,status) VALUES($1,'test_alert','test',$2,'Dashboard Settings','submitted')`,[id,company]);
- else await q(`INSERT INTO incidents(id,company_id,site_id,guard_ref,guard_session_id,incident_ref,trigger_time,ai_summary) VALUES($1,$2::int,$2::bigint,$2::bigint,$3,'INC-SYNTHETIC',NOW(),'Panic alert triggered from web app.')`,[id,company,company===1?1:null]);
+ else await q(`INSERT INTO incidents(id,company_id,site_id,guard_ref,guard_session_id,incident_ref,trigger_time,ai_summary) VALUES($1::bigint,$2::int,$2::bigint,$2::bigint,$3,'INC-SYNTHETIC-'||($1::bigint)::text,NOW(),'Panic alert triggered from web app.')`,[id,company,company===1?1:null]);
  };
  await fn({pool,q,service,calls,logs,user,exception,event,fetchImpl,local});
  }finally{service.stop();await pool.end();await admin.query('DROP DATABASE '+db);await admin.end();}
@@ -35,7 +35,71 @@ test('email normalization rejects recipient lists and header injection',()=>{
  assert.equal(normalizeEmail('  User@Example.Invalid '),'user@example.invalid');
 });
 test('real PostgreSQL: tenant email policy, capture, delivery and idempotency',{skip:!url,timeout:120000},async t=>{
- await t.test('three default roles, active/standard only, primary only, no owner or foreign users for all event scopes',()=>isolated(async({pool})=>{
+ await t.test('Elias synthetic active standard Demo System Owner is a default recipient for all three scopes without exceptions',()=>isolated(async({pool,q,user})=>{
+  await user(8,'system_owner',1,{name:'Elias (synthetic)'});
+  assert.equal((await q('SELECT count(*)::int AS count FROM notification_email_exceptions'))[0].count,0);
+  for(const type of ['SHIFT_DELAY','TEST_ALERT','PANIC_ALERT']){
+   const recipients=await resolveRecipients(pool,1,type);
+   assert.deepEqual(recipients.map(r=>r.user_id),[1,2,3,8]);
+   assert.deepEqual(recipients.filter(r=>r.user_id===8),[{user_id:8,email:'user8@example.invalid',address_kind:'primary'}]);
+  }
+  assert.equal((await q('SELECT count(*)::int AS count FROM notification_email_exceptions'))[0].count,0);
+ }));
+ await t.test('inactive Vaggelis and read-only Demo System Owners are excluded even with explicit inclusion',()=>isolated(async({pool,user,exception})=>{
+  await user(8,'system_owner',1,{name:'Vaggelis (synthetic)',status:'Inactive'});
+  await user(9,'system_owner',1,{mode:'read_only'});
+  for(const type of ['SHIFT_DELAY','TEST_ALERT','PANIC_ALERT']){
+   for(const uid of [8,9])await exception({uid,type});
+   assert.deepEqual((await resolveRecipients(pool,1,type)).map(r=>r.user_id),[1,2,3]);
+  }
+ }));
+ await t.test('Demo default owner uses normalized primary only and requires a valid primary address',()=>isolated(async({pool,q,user})=>{
+  await user(8,'system_owner',1,{email:' ELIAS@EXAMPLE.INVALID ',secondary:'secondary-owner@example.invalid'});
+  for(const type of ['SHIFT_DELAY','TEST_ALERT','PANIC_ALERT'])assert.deepEqual((await resolveRecipients(pool,1,type)).filter(r=>r.user_id===8),[{user_id:8,email:'elias@example.invalid',address_kind:'primary'}]);
+  await q("UPDATE users SET email='invalid' WHERE id=8");
+  for(const type of ['SHIFT_DELAY','TEST_ALERT','PANIC_ALERT'])assert.ok(!(await resolveRecipients(pool,1,type)).some(r=>r.user_id===8));
+ }));
+ await t.test('customer System Owner inclusion requires an active temporary user exception in each scope',()=>isolated(async({pool,q,user,exception})=>{
+  await user(8,'system_owner',1);
+  for(const type of ['SHIFT_DELAY','TEST_ALERT','PANIC_ALERT']){
+   assert.deepEqual((await resolveRecipients(pool,2,type)).map(r=>r.user_id),[7]);
+   await assert.rejects(exception({company:2,type,uid:8}),/EXPIRY_REQUIRED/);
+   const id=await exception({company:2,type,uid:8,expires:new Date(Date.now()+60000)});
+   assert.deepEqual((await resolveRecipients(pool,2,type)).map(r=>r.user_id),[7,8]);
+   await q("UPDATE notification_email_exceptions SET revoked_at=NOW(),revoked_by=6,revocation_reason='Diagnostic access ended' WHERE id=$1",[id]);
+   await exception({company:2,type,uid:8,activates:new Date(Date.now()-120000),expires:new Date(Date.now()-60000)});
+   assert.deepEqual((await resolveRecipients(pool,2,type)).map(r=>r.user_id),[7]);
+  }
+ }));
+ await t.test('Demo defaults follow authoritative membership and tenant type, with exclusions retaining precedence',()=>isolated(async({pool,q,user,exception})=>{
+  await user(8,'system_owner',1);
+  await exception({uid:8,action:'exclude_user'});
+  assert.ok(!(await resolveRecipients(pool,1,'SHIFT_DELAY')).some(r=>r.user_id===8));
+  assert.ok((await resolveRecipients(pool,1,'TEST_ALERT')).some(r=>r.user_id===8));
+  await q("UPDATE companies SET tenant_type='customer' WHERE id=1");
+  assert.ok(!(await resolveRecipients(pool,1,'TEST_ALERT')).some(r=>r.user_id===8));
+  await q("UPDATE companies SET tenant_type='demo' WHERE id=1; UPDATE users SET company_id=2 WHERE id=8");
+  for(const company of [1,2])assert.ok(!(await resolveRecipients(pool,company,'TEST_ALERT')).some(r=>r.user_id===8));
+ }));
+ await t.test('all three event types deliver only within their tenant; Demo default has no exception or secondary delivery and retries deduplicate',()=>isolated(async({pool,q,user,event,service,calls})=>{
+  await user(8,'system_owner',1,{name:'Elias (synthetic)'});
+  await user(9,'system_owner',1,{name:'Vaggelis (synthetic)',status:'Inactive'});
+  for(const type of ['SHIFT_DELAY','TEST_ALERT','PANIC_ALERT']){
+   await event(type,1,1);await event(type,2,2);
+  }
+  await service.run();await service.run();
+  const rows=await q('SELECT * FROM notification_email_deliveries');
+  assert.equal(rows.length,15);assert.equal(calls.length,15);
+  assert.equal(rows.filter(r=>r.user_id===8).length,3);
+  assert.ok(rows.every(r=>r.address_kind==='primary'&&r.attempt_count===1&&r.status==='sent'));
+  assert.ok(rows.every(r=>r.company_id===1?[1,2,3,8].includes(r.user_id):r.company_id===2&&r.user_id===7));
+  assert.ok(calls.every(c=>!c.Cc&&!c.Bcc&&!c.To.includes(',')&&!c.To.startsWith('second')));
+  assert.ok(calls.filter(c=>c.To==='user8@example.invalid').every(c=>c.TextBody.includes('Synthetic Demo')&&!c.TextBody.includes('Synthetic Customer')));
+  assert.ok(calls.filter(c=>c.To==='user7@example.invalid').every(c=>c.TextBody.includes('Synthetic Customer')&&!c.TextBody.includes('Synthetic Demo')));
+  assert.ok(!rows.some(r=>r.user_id===9||r.user_id===6));
+  assert.equal((await q('SELECT count(*)::int AS count FROM notification_email_exceptions'))[0].count,0);
+ }));
+ await t.test('three default roles, active/standard only, primary only, no customer owner or foreign users for all event scopes',()=>isolated(async({pool})=>{
   for(const type of ['SHIFT_DELAY','TEST_ALERT','PANIC_ALERT'])assert.deepEqual((await resolveRecipients(pool,1,type)).map(r=>[r.user_id,r.address_kind]),[[1,'primary'],[2,'primary'],[3,'primary']]);
   assert.deepEqual((await resolveRecipients(pool,2,'PANIC_ALERT')).map(r=>r.user_id),[7]);
  }));
