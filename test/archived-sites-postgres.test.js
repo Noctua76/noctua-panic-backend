@@ -82,6 +82,9 @@ test('archived sites: production-schema lifecycle, live readers, write races and
   const fnSource=source.slice(source.indexOf('async function handleSiteLifecycle'),source.indexOf('app.put(',source.indexOf('async function handleSiteLifecycle')));const ctx={pool,console};vm.runInNewContext(fnSource+'\nthis.restore=handleSiteLifecycle',ctx);const restored=response();await ctx.restore({params:{id:3},auth:{effective_company_id:1,user_id:1}},restored,'restore');assert.equal(restored.statusCode,200);
   assert.equal((await q('SELECT status FROM sites WHERE id=3'))[0].status,'inactive');assert.equal(await enforceOperationalSiteAccess({method:'GET',path:'/patrols/sites/3/details',auth:{effective_company_id:1}},response(),pool),false);
   const res=response();await handler('/sites',pool)({auth:{effective_company_id:1},query:{}},res);assert.ok(res.body.sites.some(s=>s.id===3&&s.status==='inactive'));
+  const duty=response();await handler('/guards/active',pool)({auth:{effective_company_id:1},query:{}},duty);assert.ok(duty.body.guards.some(g=>g.site_id===3&&!g.guard_id),'Restored inactive card must not revive the old session');
+  const locations=response();await handler('/guards/live-locations',pool)({auth:{effective_company_id:1},query:{}},locations);assert.ok(!JSON.stringify(locations.body).includes('Synthetic guard 3'));
+  const status=await service.current(1);assert.ok(status.guards.filter(g=>g.site_id===3).every(g=>!g.on_duty&&g.duty_sessions.length===0));
   assert.deepEqual((await q('SELECT row_to_json(i) row FROM incidents i WHERE site_id=3 ORDER BY id')).map(x=>x.row),before);
   await q("UPDATE sites SET status='active' WHERE id=3");assert.equal((await q('SELECT status FROM sites WHERE id=3'))[0].status,'active');
  });

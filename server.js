@@ -5021,6 +5021,7 @@ to_char(
 
 LEFT JOIN guard_sessions gs
   ON gs.site_id = s.id
+  AND s.status = 'active'
   AND gs.logout_time IS NULL
   AND (
     gs.scheduled_shift_end IS NULL
@@ -5088,7 +5089,7 @@ WHERE gs.logout_time IS NULL
         AND (
           $1::boolean IS FALSE
           AND s.company_id = $2
-    AND s.status <> 'archived'
+    AND s.status = 'active'
         )
       `,
       [
@@ -12900,7 +12901,7 @@ app.get(
   AND (
     $1::boolean IS FALSE
     AND s.company_id = $2
-    AND s.status <> 'archived'
+    AND s.status = 'active'
   )
   ORDER BY g.full_name ASC
   `,
