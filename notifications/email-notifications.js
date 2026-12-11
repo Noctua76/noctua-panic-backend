@@ -41,7 +41,7 @@ const SOURCE_SQL={
    oe.event_status,(ss.scheduled_end>(NOW() AT TIME ZONE c.timezone) AND
     ss.scheduled_start>=COALESCE((SELECT max(ended_at) AT TIME ZONE c.timezone FROM company_inactive_intervals WHERE company_id=c.id AND ended_at IS NOT NULL),ss.scheduled_start)) still_due
    FROM operational_events oe JOIN scheduled_shifts ss ON ss.id=oe.scheduled_shift_id AND ss.site_id=oe.site_id
-   JOIN sites s ON s.id=ss.site_id JOIN companies c ON c.id=s.company_id AND c.status IN ('active','pilot')
+   JOIN sites s ON s.id=ss.site_id JOIN companies c ON c.id=s.company_id AND c.status IN ('active','pilot') AND s.status<>'archived'
    LEFT JOIN guards g ON g.id=ss.guard_id AND g.site_id=s.id
    WHERE oe.id=$2 AND c.id=$1 AND oe.event_type='SHIFT_DELAY'`,
  TEST_ALERT:`SELECT c.id company_id,c.name company_name,c.timezone,e.id source_id,e.source,
@@ -55,7 +55,7 @@ const SOURCE_SQL={
    to_char(gs.scheduled_shift_end,'YYYY-MM-DD HH24:MI:SS') scheduled_end,
    i.incident_latitude,i.incident_longitude,i.incident_address
    FROM incidents i JOIN sites s ON s.id=i.site_id AND s.company_id=i.company_id
-   JOIN companies c ON c.id=i.company_id AND c.status IN ('active','pilot')
+   JOIN companies c ON c.id=i.company_id AND c.status IN ('active','pilot') AND s.status<>'archived'
    LEFT JOIN guards g ON g.id=i.guard_ref AND g.site_id=s.id
    LEFT JOIN guard_sessions gs ON gs.id=i.guard_session_id AND gs.guard_id=i.guard_ref AND gs.site_id=s.id
    WHERE i.id=$2 AND c.id=$1 AND i.ai_summary='Panic alert triggered from web app.'`

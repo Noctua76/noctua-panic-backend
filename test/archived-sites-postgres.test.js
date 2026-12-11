@@ -1,0 +1,89 @@
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const {Pool}=require('pg');
+const {readOpenIncidentCounts}=require('../incident-attention-counts');
+const {createGuardOperationalService}=require('../operations/guard-operational');
+const {enforceOperationalSiteAccess,operationalExclusions}=require('../operations/site-lifecycle-policy');
+const root=path.join(__dirname,'..'),url=process.env.TEST_DATABASE_URL;
+const source=fs.readFileSync(path.join(root,'server.js'),'utf8').replace(/\r\n/g,'\n');
+function route(pathname){const starts=[...source.matchAll(/\napp\.(get|post|put|delete)\(/g)];const m=starts.find(m=>new RegExp('^\\napp\\.\\w+\\(\\s*["\']'+pathname.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'["\']').test(source.slice(m.index)));assert.ok(m,pathname);const next=starts.find(n=>n.index>m.index);return source.slice(m.index,next?.index||source.length);}
+function handler(pathname,pool,extra={}){let fn;vm.runInNewContext(route(pathname),{app:{get:(_p,...f)=>fn=f.at(-1),post:(_p,...f)=>fn=f.at(-1)},requireAuth:()=>{},pool,console,process:{env:{}},getCompanyTimezone:async()=>'Europe/Athens',formatReportTime:value=>value,readOpenIncidentCounts,operationalExclusions,guardOperationalService:{current:async()=>({status:'ready',guards:[]})},ensureAlertEventsTable:async()=>{},INCIDENT_RESOLVED_RECENT_HOURS:2,...extra});return fn;}
+const response=()=>({statusCode:200,status(n){this.statusCode=n;return this;},json(body){this.body=body;return this;}});
+test('archived sites: production-schema lifecycle, live readers, write races and immutable history',{skip:!url,timeout:120000},async t=>{
+ assert.ok(['127.0.0.1','localhost'].includes(new URL(url).hostname));const admin=new Pool({connectionString:url}),name='archive_'+process.pid+'_'+Date.now();await admin.query('CREATE DATABASE '+name+' TEMPLATE template0');const u=new URL(url);u.pathname='/'+name;const pool=new Pool({connectionString:u.toString(),max:8}),q=async(s,a=[])=>(await pool.query(s,a)).rows;
+ try{
+ await pool.query('DROP SCHEMA public CASCADE');
+ await pool.query(fs.readFileSync(path.join(root,'test/fixtures/guard-operational-production-schema.sql'),'utf8'));
+ await pool.query('SET search_path=public,pg_catalog');
+ await pool.query(fs.readFileSync(path.join(root,'database/2026-12-05-guard-operational-intelligence.sql'),'utf8'));
+ await q(`INSERT INTO companies(id,name,site_prefix) VALUES(1,'Synthetic Alpha','AAA'),(2,'Synthetic Foreign','BBB');
+ INSERT INTO sites(id,company_id,name,location,status,site_number,site_code) VALUES(1,1,'Active Synthetic','Synthetic city','active',1,'AAA-001'),(2,1,'Inactive Synthetic','Synthetic city','inactive',2,'AAA-002'),(3,1,'Archived Synthetic','Synthetic city','active',3,'AAA-003'),(4,2,'Foreign Synthetic','Other city','active',1,'BBB-001');
+ INSERT INTO guards(id,full_name,username,site_id,password_hash) SELECT id,'Synthetic guard '||id,'synthetic.guard.'||id,id,'$2SYNTHETIC' FROM sites;
+ INSERT INTO users(id,full_name,username,password_hash,company_id) VALUES(1,'Synthetic Admin','synthetic.admin','SYNTHETIC',1);`);
+ await q(`INSERT INTO guard_sessions(id,guard_id,site_id,login_time,last_heartbeat,scheduled_shift_start,scheduled_shift_end) SELECT id,id,id,(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '1 hour',NOW(),(NOW() AT TIME ZONE 'Europe/Athens')-INTERVAL '2 hours',(NOW() AT TIME ZONE 'Europe/Athens')+INTERVAL '3 hours' FROM sites;
+ INSERT INTO incidents(id,company_id,site_id,guard_ref,guard_session_id,incident_ref,trigger_time,ai_summary,status) SELECT id,company_id,id,id,id,'SYN-'||id,NOW(),'Panic alert triggered from web app.','active' FROM sites;
+ INSERT INTO incidents(id,company_id,site_id,guard_ref,incident_ref,trigger_time,status) VALUES(10,1,1,1,'SYN-SECOND',NOW(),'in_progress'),(11,1,3,3,'SYN-ARCHIVE-RESOLVED',NOW()-INTERVAL '1 day','resolved');
+ INSERT INTO patrol_points(id,site_id,point_name,active,qr_token) SELECT id,id,'Synthetic point '||id,true,gen_random_uuid() FROM sites;
+ INSERT INTO patrol_schedules(id,site_id,patrol_point_id,schedule_type,active,scheduled_date,scheduled_time) SELECT id,id,id,'manual',true,CURRENT_DATE,'00:00' FROM sites;
+ INSERT INTO patrol_logs(id,site_id,guard_id,point_id,patrol_time,completion_status) SELECT id,id,id,id,NOW()-INTERVAL '1 hour','completed' FROM sites;`);
+ const service=createGuardOperationalService({pool,logger:{error:()=>{}}});assert.ok(await service.reconcile());
+ const before=(await q('SELECT row_to_json(i) row FROM incidents i WHERE site_id=3 ORDER BY id')).map(x=>x.row);
+ await q("UPDATE sites SET status='archived' WHERE id=3");
+ await pool.query(fs.readFileSync(path.join(root,'database/2026-12-11-archived-site-operational-boundary.sql'),'utf8'));
+ await t.test('live cards, all incidents, timeline and aggregates exclude archived, preserve inactive and tenant isolation',async()=>{
+  const req={auth:{effective_company_id:1},query:{}};
+  for(const endpoint of ['/incidents/site-monitoring','/incidents/live','/dashboard/incident-timeline','/guards/active','/guards/live-locations','/sites','/dashboard/metrics']){
+   const res=response();await handler(endpoint,pool)(req,res);assert.equal(res.statusCode,200,endpoint+JSON.stringify(res.body));
+   const text=JSON.stringify(res.body);assert.ok(!text.includes('Archived Synthetic'),endpoint);assert.ok(!text.includes('Foreign Synthetic'),endpoint);
+   if(endpoint==='/incidents/site-monitoring'){assert.deepEqual(Array.from(res.body.cards,c=>Number(c.siteId)),[1,2]);assert.equal(res.body.open_incident_counts.active,2);assert.equal(res.body.open_incident_counts.in_progress,1);}
+   if(endpoint==='/guards/active'){assert.deepEqual(res.body.guards.map(r=>r.site_id),[1,2]);assert.deepEqual(res.body.operational_exclusions.site_ids,[3]);}
+  }
+  assert.deepEqual(await readOpenIncidentCounts(pool,1),{active:2,in_progress:1});
+  assert.deepEqual(await readOpenIncidentCounts(pool,2),{active:1,in_progress:0});
+ });
+ await t.test('patrol lists/queues exclude archived; historical site navigation remains tenant scoped',async()=>{
+  const res=response();await handler('/patrols/sites',pool)({auth:{effective_company_id:1}},res);assert.equal(res.statusCode,200,JSON.stringify(res.body));
+  assert.deepEqual(res.body.sites.map(s=>s.site_id),[1,2]);assert.deepEqual(res.body.archived_history_sites.map(s=>s.site_id),[3]);
+  for(const endpoint of ['/patrols/sites/3/details','/settings/sites/3/patrol-schedules/manual','/settings/sites/3/patrol-points','/admin/scheduled-shifts/generate','/settings/guards']){
+   const res=response(),req={method:endpoint.endsWith('details')?'GET':'POST',path:endpoint,auth:{effective_company_id:1},body:{site_id:3}};
+   assert.equal(await enforceOperationalSiteAccess(req,res,pool),true);assert.equal(res.body.code,'SITE_ARCHIVED');
+   const other=response();await enforceOperationalSiteAccess({...req,auth:{effective_company_id:2}},other,pool);assert.equal(other.statusCode,404);assert.equal(other.body.code,'SITE_NOT_FOUND');
+  }
+  for(const site of [1,2])assert.equal(await enforceOperationalSiteAccess({method:'POST',path:'/settings/sites/'+site+'/patrol-points',auth:{effective_company_id:1}},response(),pool),false);
+  for(const endpoint of ['/incidents/resolved','/patrols/missed-history','/patrols/completed-history','/guards/shifts/history','/settings/sites/3/restore'])assert.equal(await enforceOperationalSiteAccess({method:'GET',path:endpoint,auth:{effective_company_id:1}},response(),pool),false);
+ });
+ await t.test('actual guard login and existing authenticated session reject archived sites before operational effects',async()=>{
+  const {archivedSiteResponse}=require('../operations/site-lifecycle-policy');
+  const login=handler('/guard/login',pool,{crypto:require('node:crypto'),bcrypt:{compare:async()=>true},authProtection:{getThrottle:async()=>null,recordSuccess:async()=>{}},archivedSiteResponse,INVALID_ACCOUNT_PASSWORD_HASH:'SYNTHETIC',rejectInvalidCredentials:()=>assert.fail('Synthetic valid password must reach site gate')});
+  const res=response();await login({body:{username:'synthetic.guard.3',password:'SYNTHETIC',site_id:1,company_id:2}},res);assert.equal(res.statusCode,403);assert.equal(res.body.code,'SITE_ARCHIVED');
+  const inactive=response();await login({body:{username:'synthetic.guard.2',password:'SYNTHETIC'}},inactive);assert.equal(inactive.body.code,'SITE_INACTIVE');
+  await q("UPDATE guard_sessions SET session_token='synthetic-archive-session' WHERE id=3");
+  const start=source.indexOf('async function requireGuardAuth('),end=source.indexOf('// AUTH CONTEXT TEST',start),ctx={pool,console,archivedSiteResponse};
+  vm.runInNewContext(source.slice(start,end)+'\nthis.authenticate=requireGuardAuth',ctx);const denied=response();let continued=false;await ctx.authenticate({headers:{authorization:'Bearer synthetic-archive-session'},path:'/alert'},denied,()=>continued=true);assert.equal(denied.body.code,'SITE_ARCHIVED');assert.equal(continued,false);
+ });
+ await t.test('database write guard rejects new archived sessions, alerts, reports, patrols and schedules without touching history',async()=>{
+  const inserts=["INSERT INTO guard_sessions(guard_id,site_id) VALUES(3,3)","INSERT INTO incidents(site_id,company_id,guard_ref) VALUES(3,1,3)","INSERT INTO scheduled_shifts(site_id,scheduled_start,scheduled_end) VALUES(3,NOW(),NOW()+INTERVAL '1 hour')","INSERT INTO patrol_points(site_id,point_name) VALUES(3,'blocked')","INSERT INTO patrol_schedules(site_id,schedule_type) VALUES(3,'manual')","INSERT INTO patrol_logs(site_id,guard_id,point_id) VALUES(3,3,3)","INSERT INTO guard_shift_reports(company_id,site_id,guard_id,session_id,report_number,category,priority,message) VALUES(1,3,3,3,'SYN-ARCH','OTHER','LOW','Synthetic')"];
+  for(const sql of inserts)await assert.rejects(q(sql),e=>e.message==='SITE_ARCHIVED',sql);
+  assert.deepEqual((await q('SELECT row_to_json(i) row FROM incidents i WHERE site_id=3 ORDER BY id')).map(x=>x.row),before);
+  assert.equal((await q('SELECT count(*)::int n FROM patrol_logs WHERE site_id=3'))[0].n,1);
+  const history=response();await handler('/sites',pool)({auth:{effective_company_id:1},query:{include_archived:'history'}},history);assert.deepEqual(history.body.sites.map(s=>s.id),[1,2,3]);
+  const resolved=response();await handler('/incidents/resolved',pool)({auth:{effective_company_id:1},query:{}},resolved);assert.equal(resolved.statusCode,200);assert.ok(JSON.stringify(resolved.body).includes('Archived Synthetic'));
+ });
+ await t.test('archived guard assessments disappear immediately; polling does not write or erase ledger history',async()=>{
+  const count=async()=>Number((await q('SELECT count(*) n FROM guard_operational_history'))[0].n),n=await count();
+  const current=await service.current(1);assert.notEqual(current.status,'unavailable');assert.ok(current.guards.every(g=>g.site_id!==3));await service.current(1);assert.equal(await count(),n);
+ });
+ await t.test('archive/insert concurrency serializes and cannot race a new session into an archived site',async()=>{
+  const a=await pool.connect(),b=await pool.connect();try{await a.query('BEGIN');await a.query("UPDATE sites SET status='archived' WHERE id=1");
+   let settled=false;const pending=b.query('INSERT INTO guard_sessions(guard_id,site_id) VALUES(1,1)').then(()=>{settled=true;throw Error('must reject')},e=>{settled=true;return e;});
+   await new Promise(r=>setTimeout(r,50));assert.equal(settled,false);await a.query('COMMIT');assert.equal((await pending).message,'SITE_ARCHIVED');
+  }finally{await a.query('ROLLBACK');a.release();b.release();}await q("UPDATE sites SET status='active' WHERE id=1");
+ });
+ await t.test('restore returns inactive without operational activation; explicit activation is separate',async()=>{
+  const fnSource=source.slice(source.indexOf('async function handleSiteLifecycle'),source.indexOf('app.put(',source.indexOf('async function handleSiteLifecycle')));const ctx={pool,console};vm.runInNewContext(fnSource+'\nthis.restore=handleSiteLifecycle',ctx);const restored=response();await ctx.restore({params:{id:3},auth:{effective_company_id:1,user_id:1}},restored,'restore');assert.equal(restored.statusCode,200);
+  assert.equal((await q('SELECT status FROM sites WHERE id=3'))[0].status,'inactive');assert.equal(await enforceOperationalSiteAccess({method:'GET',path:'/patrols/sites/3/details',auth:{effective_company_id:1}},response(),pool),false);
+  const res=response();await handler('/sites',pool)({auth:{effective_company_id:1},query:{}},res);assert.ok(res.body.sites.some(s=>s.id===3&&s.status==='inactive'));
+  assert.deepEqual((await q('SELECT row_to_json(i) row FROM incidents i WHERE site_id=3 ORDER BY id')).map(x=>x.row),before);
+  await q("UPDATE sites SET status='active' WHERE id=3");assert.equal((await q('SELECT status FROM sites WHERE id=3'))[0].status,'active');
+ });
+ }finally{await pool.end();await admin.query('DROP DATABASE '+name);await admin.end();}
+});

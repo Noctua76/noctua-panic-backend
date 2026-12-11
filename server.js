@@ -1,3 +1,4 @@
+const {archivedSiteResponse,enforceOperationalSiteAccess,operationalExclusions}=require('./operations/site-lifecycle-policy');
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
@@ -144,7 +145,7 @@ async function processPendingShiftDelayEmails() {
     SELECT c.id,'SHIFT_DELAY',oe.id
     FROM operational_events oe
     JOIN scheduled_shifts ss ON ss.id=oe.scheduled_shift_id AND ss.site_id=oe.site_id
-    JOIN sites s ON s.id=ss.site_id
+    JOIN sites s ON s.id=ss.site_id AND s.status <> 'archived'
     JOIN companies c ON c.id=s.company_id AND c.status IN ('active', 'pilot')
     WHERE oe.event_type='SHIFT_DELAY' AND oe.event_status='open' AND oe.email_status='pending'
       AND ss.scheduled_end>(NOW() AT TIME ZONE COALESCE(c.timezone,'Europe/Athens'))
@@ -2481,7 +2482,10 @@ company_id: auth.company_id,
   return;
 }
 
-    dashboardRbac.enforceRequestPermission(req, res, next);
+    await dashboardRbac.enforceRequestPermission(req, res, async () => {
+      if (await enforceOperationalSiteAccess(req, res, pool)) return;
+      next();
+    });
   } catch (err) {
     console.error("Authentication middleware error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
 
@@ -2511,6 +2515,8 @@ async function requireGuardAuth(req, res, next) {
     gs.id AS session_id,
     gs.guard_id,
     s.company_id,
+    s.status AS site_status,
+    assigned_site.status AS assigned_site_status,
     gs.site_id,
     gs.scheduled_shift_start,
     gs.scheduled_shift_end,
@@ -2525,6 +2531,7 @@ c.status AS company_status
   FROM guard_sessions gs
   JOIN guards g
     ON g.id = gs.guard_id
+  JOIN sites assigned_site ON assigned_site.id=g.site_id
   JOIN sites s
     ON s.id = gs.site_id
   JOIN companies c
@@ -2552,6 +2559,8 @@ c.status AS company_status
     }
 
     const guardAuth = result.rows[0];
+    if ((guardAuth.site_status === "archived" || guardAuth.assigned_site_status === "archived") && req.path !== "/guard/logout") return archivedSiteResponse(res);
+    if (guardAuth.site_status === "inactive" && req.path !== "/guard/logout") return res.status(403).json({status:"error",code:"SITE_INACTIVE",message:"Site must be explicitly activated before operational use."});
 
 if (!["active", "pilot"].includes(guardAuth.company_status)) {
   return res.status(403).json({
@@ -3671,7 +3680,7 @@ function getScheduledShiftFromRules(shiftRules, date = new Date()) {
 async function generateScheduledShiftsForSite(siteId, targetDate) {
   const siteResult = await pool.query(
     `
-    SELECT s.id, s.shift_rules, c.status AS company_status,
+    SELECT s.id, s.status AS site_status, s.shift_rules, c.status AS company_status,
            COALESCE(c.timezone, 'Europe/Athens') AS timezone,
            resumed.changed_at AS operational_resumed_at
     FROM sites s
@@ -3694,6 +3703,7 @@ async function generateScheduledShiftsForSite(siteId, targetDate) {
   }
 
   const site = siteResult.rows[0];
+  if (["archived", "inactive"].includes(site.site_status)) return [];
   if (!["active", "pilot"].includes(site.company_status)) {
     return [];
   }
@@ -3778,7 +3788,7 @@ async function generateScheduledShiftsForAllSites(targetDate) {
     SELECT s.id
     FROM sites s
     JOIN companies c ON c.id = s.company_id
-    WHERE c.status IN ('active', 'pilot')
+    WHERE s.status='active' AND c.status IN ('active', 'pilot')
   `);
 
   console.log("[SHIFT GENERATOR] Found");
@@ -3870,7 +3880,7 @@ async function detectShiftDelayEvents() {
       NOW(),
       'pending'
     FROM scheduled_shifts ss
-    JOIN sites delay_site ON delay_site.id = ss.site_id
+    JOIN sites delay_site ON delay_site.id = ss.site_id AND delay_site.status <> 'archived'
     JOIN companies delay_company
       ON delay_company.id = delay_site.company_id
       AND delay_company.status IN ('active', 'pilot')
@@ -4395,7 +4405,7 @@ app.post("/guard/login", async (req, res) => {
 
     const result = await pool.query(
       `
-      SELECT g.*, s.company_id, s.site_code, s.location AS site_location,
+      SELECT g.*, s.company_id, s.status AS site_status, s.site_code, s.location AS site_location,
              c.status AS company_status
       FROM guards g
       JOIN sites s ON s.id = g.site_id
@@ -4444,6 +4454,9 @@ app.post("/guard/login", async (req, res) => {
       username,
       guard.id
     );
+
+    if (guard.site_status === "archived") return archivedSiteResponse(res);
+    if (guard.site_status === "inactive") return res.status(403).json({status:"error",code:"SITE_INACTIVE",message:"Site must be explicitly activated before guard login."});
 
     if (guard.active !== true) {
       return res.status(403).json({
@@ -4961,6 +4974,7 @@ app.get(
         `
         SELECT
           s.id AS site_id,
+          s.status AS site_status,
           s.site_code,
           s.name AS site_name,
           s.location AS site_location,
@@ -5016,6 +5030,7 @@ LEFT JOIN guard_sessions gs
   AND EXISTS (
     SELECT 1
     FROM guards operational_guard
+    JOIN sites assigned_site ON assigned_site.id=operational_guard.site_id AND assigned_site.status <> 'archived'
     WHERE operational_guard.id = gs.guard_id
       AND operational_guard.access_mode = 'standard'
   )
@@ -5026,6 +5041,7 @@ LEFT JOIN guards g
         WHERE
           $1::boolean IS FALSE
           AND s.company_id = $2
+    AND s.status <> 'archived'
 
         ORDER BY s.id ASC
         `,
@@ -5038,6 +5054,7 @@ LEFT JOIN guards g
       return res.json({
         status: "ok",
         guards: result.rows,
+        operational_exclusions: await operationalExclusions(pool, req.auth.effective_company_id),
         operational: await guardOperationalService.current(req.auth.effective_company_id),
       });
     } catch (err) {
@@ -5071,6 +5088,7 @@ WHERE gs.logout_time IS NULL
         AND (
           $1::boolean IS FALSE
           AND s.company_id = $2
+    AND s.status <> 'archived'
         )
       `,
       [
@@ -5089,6 +5107,7 @@ WHERE gs.logout_time IS NULL
         AND (
           $1::boolean IS FALSE
           AND s.company_id = $2
+    AND s.status <> 'archived'
         )
       `,
       [
@@ -5109,6 +5128,7 @@ WHERE gs.logout_time IS NULL
         AND (
           $1::boolean IS FALSE
           AND s.company_id = $2
+    AND s.status <> 'archived'
         )
       `,
       [
@@ -5138,6 +5158,7 @@ WHERE gs.logout_time IS NULL
         AND (
           $1::boolean IS FALSE
           AND s.company_id = $2
+    AND s.status <> 'archived'
         )
       ORDER BY i.resolved_time DESC
       LIMIT 1
@@ -5235,6 +5256,7 @@ app.get("/dashboard/incident-timeline", requireAuth, async (req, res) => {
     AND (
       $1::boolean IS FALSE
       AND s.company_id = $2
+    AND s.status <> 'archived'
     )
   ORDER BY
     CASE
@@ -6134,7 +6156,7 @@ END AS status_class
     LIMIT 1
   ) active_guard ON true
 
-  WHERE s.status <> 'archived'
+  WHERE (s.status <> 'archived' OR $3::boolean)
   AND (
     $1::boolean IS FALSE
     AND s.company_id = $2
@@ -6145,6 +6167,7 @@ ORDER BY s.id ASC
   [
     tenantBypass,
     req.auth.effective_company_id,
+    req.query?.include_archived === "history",
   ]
 );
 
@@ -8450,6 +8473,7 @@ app.get("/incidents/live", requireAuth, async (req, res) => {
   WHERE (
     $1::boolean IS FALSE
     AND s.company_id = $2
+    AND s.status <> 'archived'
   )
 
   ORDER BY i.trigger_time DESC
@@ -8488,6 +8512,7 @@ app.get("/incidents/site-monitoring", requireAuth, async (req, res) => {
     AND (
       $1::boolean IS FALSE
       AND s.company_id = $2
+    AND s.status <> 'archived'
     )
   `,
   [
@@ -8615,6 +8640,7 @@ END AS display_status
 WHERE (
   $1::boolean IS FALSE
   AND s.company_id = $2
+    AND s.status <> 'archived'
 )
       ORDER BY s.id ASC
       `,
@@ -10744,7 +10770,7 @@ LEFT JOIN companies c
   ON c.id = s.company_id
 WHERE gs.logout_time IS NULL
   AND g.access_mode = 'standard'
-  AND c.status IN ('active', 'pilot')
+  AND c.status IN ('active', 'pilot') AND s.status <> 'archived'
   AND (
     gs.scheduled_shift_end IS NULL
     OR gs.scheduled_shift_end + INTERVAL '15 minutes'
@@ -10794,7 +10820,7 @@ ORDER BY
         ) AS gs(expected_slot)
 
         WHERE ps.schedule_type = 'recurring'
-          AND c.status IN ('active', 'pilot')
+          AND c.status IN ('active', 'pilot') AND s.status <> 'archived'
           AND ps.active = true
           AND ps.start_time IS NOT NULL
           AND ps.interval_hours IS NOT NULL
@@ -10828,7 +10854,7 @@ ORDER BY
         INNER JOIN companies c ON c.id = s.company_id
 
         WHERE ps.schedule_type = 'manual'
-          AND c.status IN ('active', 'pilot')
+          AND c.status IN ('active', 'pilot') AND s.status <> 'archived'
           AND ps.active = true
           AND ps.scheduled_date = (NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))::date
           AND is_company_operational_at(
@@ -10852,7 +10878,7 @@ ORDER BY
         FROM random_patrol_occurrences rpo
         INNER JOIN random_patrol_days rpd ON rpd.id = rpo.random_patrol_day_id
         INNER JOIN patrol_points pp ON pp.id = rpo.patrol_point_id AND pp.active = TRUE
-        INNER JOIN companies c ON c.id = rpo.company_id AND c.status IN ('active', 'pilot')
+        INNER JOIN companies c ON c.id = rpo.company_id AND c.status IN ('active', 'pilot') AND s.status <> 'archived'
         WHERE rpd.local_date = (NOW() AT TIME ZONE rpd.timezone)::date
           AND is_company_operational_at(rpo.company_id, rpo.scheduled_at, rpd.timezone)
       ),
@@ -12269,6 +12295,7 @@ app.get("/patrols/sites", requireAuth, async (req, res) => {
                 LEFT JOIN patrol_logs pl
           ON pl.site_id = s.id
 
+        WHERE s.status <> 'archived' AND s.company_id = $2
         GROUP BY
           s.id,
           s.site_code,
@@ -12334,6 +12361,7 @@ CROSS JOIN LATERAL generate_series(
 
   WHERE ps.schedule_type = 'recurring'
     AND ps.active = true
+    AND schedule_site.status <> 'archived' AND schedule_site.company_id=$2
     AND pp.active = true
     AND ps.start_time IS NOT NULL
     AND ps.interval_hours IS NOT NULL
@@ -12368,6 +12396,7 @@ AND gs.expected_slot < w.day_end
             COALESCE(c.timezone, 'Europe/Athens')
           )
   AND ps.active = true
+    AND schedule_site.status <> 'archived' AND schedule_site.company_id=$2
   AND ps.scheduled_date =
       (NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))::date
       ),
@@ -12383,7 +12412,8 @@ AND gs.expected_slot < w.day_end
         FROM random_patrol_occurrences rpo
         INNER JOIN random_patrol_days rpd ON rpd.id = rpo.random_patrol_day_id
         INNER JOIN patrol_points pp ON pp.id = rpo.patrol_point_id AND pp.active = TRUE
-        WHERE rpd.local_date = (NOW() AT TIME ZONE rpd.timezone)::date
+        WHERE EXISTS(SELECT 1 FROM sites rs WHERE rs.id=rpo.site_id AND rs.company_id=$2 AND rs.status <> 'archived')
+          AND rpd.local_date = (NOW() AT TIME ZONE rpd.timezone)::date
           AND is_company_operational_at(
             rpo.company_id,
             rpo.scheduled_at,
@@ -12542,6 +12572,8 @@ END AS patrol_status,
     res.json({
       status: "ok",
       sites: result.rows,
+      archived_history_sites: (await pool.query(`SELECT id AS site_id,site_code,name AS site_name,location AS site_location,status AS site_status
+        FROM sites WHERE company_id=$1 AND status='archived' ORDER BY id`,[req.auth.effective_company_id])).rows,
     });
   } catch (err) {
     console.error("Patrol sites load error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
@@ -12849,6 +12881,7 @@ app.get(
     g.full_name,
     g.site_id,
     s.name AS site_name,
+    s.status AS site_status,
     gs.last_latitude,
     gs.last_longitude,
     gs.last_location_accuracy,
@@ -12863,9 +12896,11 @@ app.get(
   WHERE
   gs.logout_time IS NULL
   AND g.access_mode = 'standard'
+  AND gs.site_id = s.id
   AND (
     $1::boolean IS FALSE
     AND s.company_id = $2
+    AND s.status <> 'archived'
   )
   ORDER BY g.full_name ASC
   `,
