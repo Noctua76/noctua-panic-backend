@@ -1,6 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {Pool}=require('pg');
-const {createEmailNotificationService,resolveRecipients,normalizeEmail,renderMessage,isolateIncidentNotifications,postmarkDelivery}=require('../notifications/email-notifications');
+const {createEmailNotificationService,resolveRecipients,normalizeEmail,renderMessage,isolateIncidentNotifications}=require('../notifications/email-notifications');
 const url=process.env.TEST_DATABASE_URL;
 const sql=fs.readFileSync(path.join(__dirname,'../database/2026-12-11-tenant-email-notifications.sql'),'utf8');
 const fixture=fs.readFileSync(path.join(__dirname,'fixtures/guard-operational-production-schema.sql'),'utf8');
@@ -209,6 +209,38 @@ test('real PostgreSQL: tenant email policy, capture, delivery and idempotency',{
   assert.equal(phoneCalls,2);assert.equal(result.test_id,id);assert.equal((await q("SELECT * FROM alert_events WHERE event_type='test_alert'")).length,1);
   assert.equal((await q("SELECT * FROM notification_email_sources WHERE notification_type='TEST_ALERT'")).length,1);
   await failingEmail.run();assert.equal((await q('SELECT * FROM notification_email_deliveries')).length,3);
+ }));
+ await t.test('generic injected provider handles all event types and persists normalized outcomes without a vendor dependency',()=>isolated(async({pool,q,event})=>{
+  for(const type of ['SHIFT_DELAY','TEST_ALERT','PANIC_ALERT'])await event(type);
+  const sent=[];const synthetic={async send(input){sent.push(input);return {status:'sent',provider:'synthetic',messageId:'synthetic-'+sent.length,safeErrorCode:null};}};
+  const generic=createEmailNotificationService({pool,env:{EMAIL_PROVIDER:'not-used',POSTMARK_SERVER_TOKEN:'NOT_USED'},provider:synthetic,fetchImpl:()=>assert.fail('Shared service must not request vendor')});
+  await generic.run();assert.equal(sent.length,9);
+  assert.ok(sent.every(m=>Object.keys(m).sort().join(',')==='metadata,subject,text,timeoutMs,to'));
+  assert.ok(sent.every(m=>m.timeoutMs===10000&&normalizeEmail(m.to)===m.to&&m.metadata.aegis_delivery_id));
+  assert.equal((await q("SELECT * FROM notification_email_deliveries WHERE status='sent' AND provider_message_id LIKE 'synthetic-%'")).length,9);
+  await generic.run();assert.equal(sent.length,9);assert.equal((await q('SELECT * FROM notification_email_deliveries')).length,9);
+ }));
+ await t.test('unknown provider configuration is a terminal sanitized ledger error without fallback',()=>isolated(async({pool,q,event})=>{
+  await event('TEST_ALERT');let network=0;
+  const unknown=createEmailNotificationService({pool,env:{EMAIL_PROVIDER:'SECRET_UNSUPPORTED',POSTMARK_SERVER_TOKEN:'SYNTHETIC'},fetchImpl:()=>{network++;assert.fail('No fallback');}});
+  await unknown.run();await unknown.run();assert.equal(network,0);
+  const rows=await q('SELECT * FROM notification_email_deliveries');assert.equal(rows.length,3);
+  assert.ok(rows.every(r=>r.status==='failed'&&r.safe_error_code==='EMAIL_PROVIDER_UNSUPPORTED'&&r.attempt_count===1));
+  assert.ok(!JSON.stringify(rows).includes('SECRET_UNSUPPORTED'));
+ }));
+ await t.test('injected provider retry and ambiguous outcomes use the unchanged generic ledger policy',()=>isolated(async({pool,q,event})=>{
+  await event('TEST_ALERT');let calls=0;
+  const retry=createEmailNotificationService({pool,provider:{async send(){calls++;return Object.freeze({status:'retry',provider:'synthetic',messageId:null,safeErrorCode:'EMAIL_SYNTHETIC_REJECTED'});}}});
+  await retry.run();await retry.run();assert.equal(calls,3);
+  for(let n=0;n<4;n++){await q("UPDATE notification_email_deliveries SET next_attempt_at=NOW() WHERE status='retry'");await retry.run();}
+  assert.equal(calls,15);assert.ok((await q('SELECT * FROM notification_email_deliveries')).every(r=>r.status==='failed'&&r.attempt_count===5&&r.safe_error_code==='EMAIL_RETRY_LIMIT'));
+  await event('TEST_ALERT',2);let uncertain=0;
+  const throwing=createEmailNotificationService({pool,provider:{async send(){uncertain++;throw Error('SECRET_PROVIDER_ERROR');}}});
+  await throwing.run();await throwing.run();assert.equal(uncertain,3);
+  assert.ok((await q('SELECT * FROM notification_email_deliveries WHERE source_id=2')).every(r=>r.status==='unknown'&&r.safe_error_code==='EMAIL_TRANSPORT_OUTCOME_UNKNOWN'));
+  await event('TEST_ALERT',3);
+  const invalid=createEmailNotificationService({pool,provider:{async send(){return {status:'success',provider:'synthetic',messageId:null,safeErrorCode:'SECRET raw response'};}}});
+  await invalid.run();assert.ok((await q('SELECT * FROM notification_email_deliveries WHERE source_id=3')).every(r=>r.status==='unknown'&&r.safe_error_code==='EMAIL_PROVIDER_RESULT_INVALID'));
  }));
  await t.test('Postmark failure cannot undo the persisted incident or affect successful SMS/Voice response',()=>isolated(async({pool,q,service,event})=>{
   await event('PANIC_ALERT');const before=await q('SELECT * FROM incidents');

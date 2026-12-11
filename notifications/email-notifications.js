@@ -1,4 +1,5 @@
 'use strict';
+const {createEmailProvider} = require('./email-providers');
 const DEFAULT_ROLES = ['company_administrator','operations_manager','supervisor'];
 const TYPES = ['SHIFT_DELAY','TEST_ALERT','PANIC_ALERT'];
 const normalizeEmail = value => {
@@ -78,23 +79,9 @@ function renderMessage(type,row){
   ...(row.incident_latitude!=null&&row.incident_longitude!=null?[`GPS: ${clean(row.incident_latitude)}, ${clean(row.incident_longitude)}`]:[]),
   ...(row.incident_address?[`Address: ${clean(row.incident_address)}`]:[])].join('\n')};
 }
-// Postmark has no idempotency key. A timeout/crash may follow acceptance: never replay an ambiguous attempt.
-async function postmarkDelivery({env,fetchImpl,to,message,deliveryId}){
- if(!env.POSTMARK_SERVER_TOKEN)return {status:'failed',code:'EMAIL_NOT_CONFIGURED'};
- try{
-  const response=await fetchImpl('https://api.postmarkapp.com/email',{method:'POST',signal:AbortSignal.timeout(10000),
-   headers:{Accept:'application/json','Content-Type':'application/json','X-Postmark-Server-Token':env.POSTMARK_SERVER_TOKEN},
-   body:JSON.stringify({From:env.SMTP_FROM||'info@eliaskalyvas.gr',To:to,Subject:message.subject,TextBody:message.text,
-    MessageStream:'outbound',Metadata:{aegis_delivery_id:String(deliveryId)}})});
-  const result=await response.json().catch(()=>null);
-  if(response.ok&&result?.ErrorCode===0&&typeof result.MessageID==='string')return {status:'sent',messageId:result.MessageID.slice(0,100)};
-  // Only an explicit provider rejection is eligible for retry; quota/auth/content errors are terminal.
-  if(response.status===429)return {status:'retry',code:'EMAIL_RATE_LIMITED'};
-  if(result?.ErrorCode>0)return {status:'failed',code:'EMAIL_PROVIDER_REJECTED'};
-  return {status:'unknown',code:'EMAIL_PROVIDER_OUTCOME_UNKNOWN'};
- }catch{return {status:'unknown',code:'EMAIL_TRANSPORT_OUTCOME_UNKNOWN'};}
-}
-function createEmailNotificationService({pool,env=process.env,fetchImpl=globalThis.fetch,logger=console}){
+// A timeout/crash may follow remote acceptance: never replay an ambiguous attempt.
+function createEmailNotificationService({pool,env=process.env,fetchImpl=globalThis.fetch,provider,logger=console}){
+ const emailProvider=provider||createEmailProvider({env,fetchImpl});
  let running=false,rerunRequested=false,timer;
  const safeLog=()=>logger.error('EMAIL_NOTIFICATION_FAILED',{code:'EMAIL_INTERNAL'});
  async function prepareSources(){
@@ -129,11 +116,23 @@ function createEmailNotificationService({pool,env=process.env,fetchImpl=globalTh
    await client.query("UPDATE notification_email_deliveries SET status='sending',attempt_count=attempt_count+1,attempted_at=NOW() WHERE id=$1",[d.id]);
    await client.query('COMMIT');
   }catch(e){await client.query('ROLLBACK');throw e;}finally{client.release();}
-  const result=await postmarkDelivery({env,fetchImpl,to:d.destination_email,message,deliveryId:d.id});
-  if(result.status==='retry'&&d.attempt_count>=4){result.status='failed';result.code='EMAIL_RETRY_LIMIT';}
+  let result;
+  try {
+   result=await emailProvider.send({to:d.destination_email,subject:message.subject,text:message.text,
+    metadata:{aegis_delivery_id:String(d.id)},timeoutMs:10000});
+  } catch {
+   result={status:'unknown',provider:'unknown',messageId:null,safeErrorCode:'EMAIL_TRANSPORT_OUTCOME_UNKNOWN'};
+  }
+  if(!result||!['sent','retry','failed','unknown'].includes(result.status)||
+    typeof result.provider!=='string'||!/^([a-z][a-z0-9_-]{0,39})$/.test(result.provider)||
+    !(result.messageId===null||typeof result.messageId==='string')||
+    !(result.safeErrorCode===null||(typeof result.safeErrorCode==='string'&&/^[A-Z][A-Z0-9_]{0,80}$/.test(result.safeErrorCode)))) {
+   result={status:'unknown',provider:'unknown',messageId:null,safeErrorCode:'EMAIL_PROVIDER_RESULT_INVALID'};
+  }
+  if(result.status==='retry'&&d.attempt_count>=4){result={...result,status:'failed',safeErrorCode:'EMAIL_RETRY_LIMIT'};}
   await pool.query(`UPDATE notification_email_deliveries SET status=$2,provider_message_id=$3,safe_error_code=$4,
    sent_at=CASE WHEN $2='sent' THEN NOW() ELSE sent_at END,failed_at=CASE WHEN $2 IN ('failed','unknown') THEN NOW() ELSE failed_at END,
-   next_attempt_at=NOW()+INTERVAL '5 minutes' WHERE id=$1 AND status='sending'`,[d.id,result.status,result.messageId||null,result.code||null]);
+   next_attempt_at=NOW()+INTERVAL '5 minutes' WHERE id=$1 AND status='sending'`,[d.id,result.status,result.messageId||null,result.safeErrorCode||null]);
   return true;
  }
  async function run(){
@@ -164,4 +163,4 @@ function createEmailNotificationService({pool,env=process.env,fetchImpl=globalTh
 async function isolateIncidentNotifications(dispatch){
  try{return await dispatch();}catch{return {status:'failed',reason:'NOTIFICATION_DELIVERY_FAILED',notifications:{sms:[],voice:[]}};}
 }
-module.exports={isolateIncidentNotifications,DEFAULT_ROLES,TYPES,normalizeEmail,resolveRecipients,RECIPIENTS_SQL,SOURCE_SQL,renderMessage,postmarkDelivery,createEmailNotificationService};
+module.exports={isolateIncidentNotifications,DEFAULT_ROLES,TYPES,normalizeEmail,resolveRecipients,RECIPIENTS_SQL,SOURCE_SQL,renderMessage,createEmailNotificationService};

@@ -21,6 +21,14 @@ Policies retain original reason/creator/activation/expiration. Updates may only 
 
 `internal/prepare-demo-email-exception.sql` is an unexecuted preparation procedure. Real company/user/creator IDs must be inspected and verified before supplying them. It checks the exact Demo name and type, checks for other-company active inclusions, and ends with ROLLBACK. It is not a migration or activation script. It enables primary only for the three scopes; there is no production seed.
 
+## Internal provider boundary
+
+The shared worker calls only `provider.send({to, subject, text, metadata, timeoutMs})`. The normalized result is `{status, provider, messageId, safeErrorCode}`, where status is sent/retry/failed/unknown. Worker validation, ledger mapping and retry limits depend only on this contract. A provider can be injected internally for isolated tests; production selection uses a fixed allowlist in `notifications/email-providers/index.js`.
+
+Postmark is the only implemented production adapter, in `notifications/email-providers/postmark.js`. It owns the endpoint, token header, From/To/request serialization, response parsing, provider error decisions and timeout signal. `EMAIL_PROVIDER=postmark` explicitly selects it; when the variable is absent the existing Postmark default remains. No production environment change is required. An explicit unknown or empty value returns a terminal, non-sensitive EMAIL_PROVIDER_UNSUPPORTED result, without fallback/network access and without preventing the operational Backend from starting. No company-facing setting, dynamic module import, SES implementation, migration or provider dependency is added.
+
+Exactly one validated mailbox is supplied per adapter request. Existing sender/metadata shape, ten-second timeout ceiling, explicit 429 retry, terminal provider/quota rejection, and uncertain-outcome handling remain equivalent. The unchanged ledger stores the normalized messageId and safeErrorCode in its existing generic columns; no schema alteration is needed. Invalid adapter results or escaping adapter errors are conservatively unknown and never automatically replayed. Future production adapters must honor the same bounded-time and uncertainty contract.
+
 ## Capture, persistence and dispatch
 
 The one additive migration creates three internal tables: notification_email_exceptions, notification_email_sources and notification_email_deliveries, plus supporting indexes/functions/triggers. Transactional inserts capture newly created Panic incidents and Test summary rows; newly created SHIFT_DELAY events are captured similarly. No historical Panic/Test backfill is performed. Existing pending open SHIFT_DELAY rows retain bounded discovery through the existing monitor. No 15-minute detector, event uniqueness, schedule, incident insert values or provider phone logic changes.
