@@ -7,6 +7,7 @@ function createLiveKitProvider({env=process.env,Token=AccessToken,Client=RoomSer
  const client=new Client(url.replace(/^wss:/,'https:'),key,secret,{requestTimeout:5,failover:false});
  const room=c=>'aegis-video-'+(c.live_room_id||c.id);
  return Object.freeze({provider:'livekit',url,cloud,
+  async readiness(){try{await client.listRooms([]);return true;}catch{fail('VIDEO_LIVE_UNAVAILABLE',503);}},
   async token(capture,identity,publish){const t=new Token(key,secret,{identity,ttl:30});t.addGrant({room:room(capture),roomJoin:true,canPublish:publish,canPublishSources:publish?[TrackSource.CAMERA]:[],canSubscribe:!publish,canPublishData:false,canUpdateOwnMetadata:false,roomAdmin:false,roomList:false,roomCreate:false,roomRecord:false});return t.toJwt();},
   async ensureRoom(c){try{await client.createRoom({name:room(c),emptyTimeout:15,departureTimeout:5,maxParticipants:4});}catch(e){if(e.code!=='already_exists'&&e.status!==409)fail('VIDEO_LIVE_UNAVAILABLE',503);}},
   async publisherPresent(c){try{const p=await client.getParticipant(room(c),'publisher-'+c.id);return p.tracks?.some(t=>t.type===1&&t.source===1&&!t.muted)===true;}catch(e){if(['not_found','NOT_FOUND'].includes(e.code)||e.status===404)return false;fail('VIDEO_LIVE_UNAVAILABLE',503);}},
