@@ -16,5 +16,5 @@ const {execFileSync}=require('node:child_process');
   const keys=Keyring.fromEnvironment(process.env);const envelope=keys.seal('readiness','shift-video-readiness',{}, {synthetic:true});result.keyCustody=keys.open('readiness','shift-video-readiness',{},envelope).synthetic===true;
   execFileSync(process.env.FFPROBE_PATH||'ffprobe',['-version'],{timeout:5000,stdio:'ignore'});result.mediaValidator=true;
  }catch(e){result.safeErrorCode=/^VIDEO_[A-Z_]+$/.test(e.code||'')?e.code:'VIDEO_READINESS_INCOMPLETE';process.exitCode=2;}
- finally{await pool.end();console.log(JSON.stringify(result));}
+ finally{await pool.end();if(!['migration','privateStorage','livekit','keyCustody','mediaValidator'].every(check=>result[check]===true)){process.exitCode=2;result.safeErrorCode||='VIDEO_READINESS_INCOMPLETE';}console.log(JSON.stringify(result));}
 })().catch(()=>{console.log(JSON.stringify({safeErrorCode:'VIDEO_READINESS_INCOMPLETE',productionMutations:false}));process.exitCode=2;});
