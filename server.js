@@ -42,6 +42,7 @@ const {
 } = require("./patrol/random-patrols");
 const { PATROL_TIMING } = require("./patrol/lifecycle");
 const { createShiftReportsRouter } = require("./reports/shift-reports");
+const { createShiftReportVideoRuntime } = require("./reports/video/routes");
 const { createSupabaseGuardReportsStorage } = require("./storage/supabase-storage");
 const { registerSiteSopRoutes } = require("./site-sop");
 const {
@@ -8020,6 +8021,12 @@ app.use(createRandomPatrolRouter({
   requireAllPermissions: dashboardRbac.requireAllPermissions,
 }));
 
+const shiftReportVideo = createShiftReportVideoRuntime({
+  requireAuth, requireGuardAuth,
+  keysFactory: () => questionnaireRuntime.service().keys,
+});
+app.use(shiftReportVideo.router);
+
 app.use(
   createShiftReportsRouter({
     pool,
@@ -8027,6 +8034,7 @@ app.use(
     requireGuardAuth,
     storage: createSupabaseGuardReportsStorage(),
     puppeteer,
+    videoService: shiftReportVideo.service,
   })
 );
 
@@ -14732,6 +14740,7 @@ async function startBackend() {
   emailNotifications.start();
   systemStatusService.startMonitor();
   guardOperationalService.start();
+  shiftReportVideo.start();
 
   setInterval(() => {
     refreshTemporaryAccessExpirations().catch((error) => {

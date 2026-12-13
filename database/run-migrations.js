@@ -25,6 +25,7 @@ const MIGRATIONS = [
   "2026-12-07-site-analytics-requirements.sql",
   "2026-12-11-tenant-email-notifications.sql",
   "2026-12-11-archived-site-operational-boundary.sql",
+  "2026-12-13-shift-report-video.sql",
 ];
 
 async function runMigrations(pool) {

@@ -248,7 +248,7 @@ async function removeStorageWithRetry(storage, paths, attempts = 3) {
   throw lastError;
 }
 
-function createShiftReportsRouter({ pool, requireAuth, requireGuardAuth, storage, puppeteer }) {
+function createShiftReportsRouter({ pool, requireAuth, requireGuardAuth, storage, puppeteer, videoService = null }) {
   if (!pool || !requireAuth || !requireGuardAuth || !storage || !puppeteer) {
     throw new Error("Shift Reports router dependencies are required");
   }
@@ -281,6 +281,15 @@ function createShiftReportsRouter({ pool, requireAuth, requireGuardAuth, storage
       );
       if (!sessionResult.rows.length) throw badRequest("The active shift has ended", 409);
       const session = sessionResult.rows[0];
+      let videoSubmission = null;
+      if (req.body.capture_id) {
+        if (!videoService) throw badRequest("Video unavailable", 503);
+        videoSubmission = await videoService.prepareSubmission(client, guard, req.body.capture_id, input);
+        if (videoSubmission.existing) {
+          await client.query("COMMIT");
+          return res.status(201).json({ status: "ok", report: videoSubmission.existing });
+        }
+      }
       const sequence = await client.query("SELECT nextval(pg_get_serial_sequence('guard_shift_reports', 'id')) AS id");
       const id = sequence.rows[0].id;
       const number = reportNumber(session.local_date, id);
@@ -310,6 +319,7 @@ function createShiftReportsRouter({ pool, requireAuth, requireGuardAuth, storage
          VALUES ($1,$2,'SHIFT_REPORT_CREATED','GUARD',$3)`,
         [id, guard.company_id, guard.guard_id]
       );
+      if (videoSubmission) await videoService.bindSubmission(client, guard, videoSubmission, inserted.rows[0]);
       await client.query("COMMIT");
       return res.status(201).json({ status: "ok", report: inserted.rows[0] });
     } catch (error) {

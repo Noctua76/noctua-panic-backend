@@ -40,6 +40,8 @@ function routePermission(method, path) {
   if (path.startsWith("/analytics")) return "analytics.view";
   if (path === "/system/status/global") return "system_status.global";
   if (path.startsWith("/system/status")) return "system_status.tenant";
+  if (/^\/shift-reports\/video\/(live|captures|leases)(?:\/|$)/.test(path)) return "shift_reports.live_view";
+  if (/^\/shift-reports\/\d+\/video(?:\/|$)/.test(path)) return "shift_reports.video_view";
   if (path.startsWith("/shift-reports")) {
     if (/\/acknowledge$/.test(path)) return "shift_reports.acknowledge";
     if (/\/read$/.test(path)) return "shift_reports.read";
