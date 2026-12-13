@@ -129,7 +129,7 @@ jobs:
       - name: Fetch immutable matching Guard and Dashboard candidates
         run: |
           git clone --quiet https://github.com/Noctua76/noctua-panic-webapp.git "$AEGIS_VIDEO_GUARD_SOURCE"
-          git -C "$AEGIS_VIDEO_GUARD_SOURCE" checkout --quiet 0781fa8c0402100612d53816c92a022d1a4dced8
+          git -C "$AEGIS_VIDEO_GUARD_SOURCE" checkout --quiet e87ca26db713c78d54ba1ea61c984942d3e31e14
           npm ci --prefix "$AEGIS_VIDEO_GUARD_SOURCE" --no-audit --no-fund
           npm run build:video --prefix "$AEGIS_VIDEO_GUARD_SOURCE"
           git clone --quiet https://github.com/Noctua76/aegis-link-dashboard.git "$AEGIS_VIDEO_DASHBOARD_SOURCE"
