@@ -9,7 +9,8 @@ const SOURCE=`FROM shift_report_video_captures v
  LEFT JOIN guard_shift_reports r ON r.id=v.report_id AND r.company_id=v.company_id
  LEFT JOIN users u ON u.id=v.first_viewed_by
  WHERE v.company_id=$1 AND v.mode='LIVE' AND v.inbox_open AND s.status<>'archived'
- AND (r.id IS NULL OR r.status<>'ACKNOWLEDGED')`;
+ AND (r.id IS NULL OR r.status<>'ACKNOWLEDGED')
+ AND (v.live_confirmed_at IS NOT NULL OR (v.retention_version=1 AND v.report_id IS NOT NULL))`;
 // Every page is bounded and reads ONLY pending captures, not all video/audit history.
 // Repeated snapshots deliberately recover missed hints, late commits and restarted servers.
 async function inbox(auth,after){

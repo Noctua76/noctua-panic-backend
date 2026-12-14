@@ -10,7 +10,7 @@ async function ownedLease(auth,id){
 async function floorLock(service,id,work){
  const db=await service.pool.connect();let locked=false;
  try{locked=(await db.query('SELECT pg_try_advisory_lock(hashtextextended($1,913)) locked',['shift-video-voice:'+id])).rows[0].locked;if(!locked)fail('VIDEO_TALK_BUSY',409);return await work(db);}
- finally{if(locked)await db.query('SELECT pg_advisory_unlock(hashtextextended($1,913))',['shift-video-voice:'+id]).catch(()=>{});db.release();}
+ finally{let discard=false;if(locked){try{await db.query('SELECT pg_advisory_unlock(hashtextextended($1,913))',['shift-video-voice:'+id]);}catch{discard=true;}}db.release(discard);}
 }
 async function transaction(db,work){try{await db.query('BEGIN');await db.query("SET LOCAL lock_timeout='1500ms'; SET LOCAL statement_timeout='5s'");const out=await work();await db.query('COMMIT');return out;}catch(e){await db.query('ROLLBACK').catch(()=>{});throw e;}}
 async function revoke(service,db,c){
@@ -36,7 +36,7 @@ async function talk(auth,id){
   if(!c.voice_grant_pending)return{talking:true,lease_seconds:15};
   try{
    await this.liveFactory().setTalk(c,'viewer-'+l.id,true);
-   const changed=await db.query(`UPDATE shift_report_video_captures SET voice_grant_pending=false WHERE id=$1 AND voice_lease_id=$2 AND voice_until>now() AND NOT voice_cleanup_pending AND live_room_id=$3 AND recording_state='RECORDING' RETURNING id`,[c.id,l.id,l.live_room_id]);
+   const changed=await db.query(`UPDATE shift_report_video_captures SET voice_grant_pending=false WHERE id=$1 AND voice_lease_id=$2 AND voice_until>now() AND NOT voice_cleanup_pending AND live_room_id=$3 AND recording_state='RECORDING' AND EXISTS(SELECT 1 FROM shift_report_video_leases l JOIN users u ON u.id=l.user_id JOIN admin_sessions a ON a.id=l.admin_session_id WHERE l.id=$2 AND l.closed_at IS NULL AND l.expires_at>now() AND u.status='active' AND u.authorization_version=l.authorization_version AND a.is_active) AND EXISTS(SELECT 1 FROM shift_report_video_policies p WHERE p.company_id=shift_report_video_captures.company_id AND p.enabled AND p.live_enabled AND p.voice_enabled) RETURNING id`,[c.id,l.id,l.live_room_id]);
    if(!changed.rowCount)fail('VIDEO_TALK_EXPIRED',409);
    await this.audit(db,c,'TALK_GRANTED','ADMIN',auth.user_id,l.id+':'+c.voice_until.toISOString());return{talking:true,lease_seconds:15};
   }catch{

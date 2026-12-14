@@ -18,6 +18,7 @@ ALTER TABLE shift_report_video_captures
  ADD COLUMN audio_allowed boolean NOT NULL DEFAULT false,
  ADD COLUMN audio_requested boolean NOT NULL DEFAULT false,
  ADD COLUMN has_audio boolean,
+ ADD COLUMN live_confirmed_at timestamptz,
  ADD COLUMN first_viewed_at timestamptz,
  ADD COLUMN first_viewed_by integer REFERENCES users(id),
  ADD COLUMN first_viewed_lease uuid,
@@ -51,6 +52,7 @@ BEGIN
  IF NEW.retention_version=2 AND NEW.ready_at IS NOT NULL AND NEW.expires_at<>NEW.ready_at+interval '24 hours' THEN RAISE EXCEPTION 'VIDEO_RETENTION_INVALID'; END IF;
  IF NEW.audio_requested AND NOT NEW.audio_allowed THEN RAISE EXCEPTION 'VIDEO_AUDIO_NOT_ALLOWED'; END IF;
  IF TG_OP='UPDATE' AND OLD.audio_requested AND NOT NEW.audio_requested THEN RAISE EXCEPTION 'VIDEO_AUDIO_CONSENT_IMMUTABLE'; END IF;
+ IF TG_OP='UPDATE' AND OLD.live_confirmed_at IS NOT NULL AND NEW.live_confirmed_at IS DISTINCT FROM OLD.live_confirmed_at THEN RAISE EXCEPTION 'VIDEO_LIVE_CONFIRMATION_IMMUTABLE'; END IF;
  IF TG_OP='UPDATE' AND OLD.first_viewed_at IS NOT NULL AND
  (NEW.first_viewed_at,NEW.first_viewed_by,NEW.first_viewed_lease) IS DISTINCT FROM
  (OLD.first_viewed_at,OLD.first_viewed_by,OLD.first_viewed_lease) THEN RAISE EXCEPTION 'VIDEO_FIRST_VIEW_IMMUTABLE'; END IF;
@@ -68,8 +70,8 @@ END $$;
 -- Notification is a commit-time refresh HINT, never the source of truth. No private payload.
 CREATE FUNCTION notify_shift_video_inbox() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
- IF TG_OP='INSERT' OR (NEW.recording_state,NEW.connection_state,NEW.report_id,NEW.first_viewed_at,NEW.inbox_open,NEW.voice_lease_id,NEW.voice_cleanup_pending)
- IS DISTINCT FROM (OLD.recording_state,OLD.connection_state,OLD.report_id,OLD.first_viewed_at,OLD.inbox_open,OLD.voice_lease_id,OLD.voice_cleanup_pending) THEN
+ IF TG_OP='INSERT' OR (NEW.recording_state,NEW.connection_state,NEW.report_id,NEW.first_viewed_at,NEW.live_confirmed_at,NEW.inbox_open,NEW.voice_lease_id,NEW.voice_cleanup_pending)
+ IS DISTINCT FROM (OLD.recording_state,OLD.connection_state,OLD.report_id,OLD.first_viewed_at,OLD.live_confirmed_at,OLD.inbox_open,OLD.voice_lease_id,OLD.voice_cleanup_pending) THEN
   PERFORM pg_notify('aegis_shift_video_inbox',NEW.company_id::text);
  END IF;
  RETURN NULL;
