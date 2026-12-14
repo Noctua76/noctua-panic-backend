@@ -65,7 +65,7 @@ async function cleanupTalk(){
 function installVoice(Service){
  const renew=Service.prototype.renew,close=Service.prototype.closeLease,tick=Service.prototype.tick;
  Object.assign(Service.prototype,{talk,releaseTalk,cleanupTalk,
-  async renew(auth,id){const result=await renew.call(this,auth,id);try{admin(auth,'talk');}catch{await this.releaseTalk(auth,id).catch(()=>{});return result;}await this.pool.query("UPDATE shift_report_video_captures SET voice_until=now()+interval '15 seconds' WHERE voice_lease_id=$1 AND NOT voice_cleanup_pending AND NOT voice_grant_pending AND voice_until>now()",[id]);return result;},
+  async renew(auth,id){const result=await renew.call(this,auth,id);try{admin(auth,'talk');}catch{await this.releaseTalk(auth,id).catch(()=>{});return{...result,talk_owned:false};}const floor=await this.pool.query("UPDATE shift_report_video_captures SET voice_until=now()+interval '15 seconds' WHERE voice_lease_id=$1 AND NOT voice_cleanup_pending AND NOT voice_grant_pending AND voice_until>now() AND EXISTS(SELECT 1 FROM shift_report_video_policies p WHERE p.company_id=shift_report_video_captures.company_id AND p.enabled AND p.live_enabled AND p.voice_enabled) RETURNING id",[id]);return{...result,talk_owned:floor.rowCount===1};},
   async closeLease(auth,id){await this.releaseTalk(auth,id).catch(()=>{});return close.call(this,auth,id);},
   async tick(){await tick.call(this);if(this.talkWorking)return;this.talkWorking=true;try{await this.cleanupTalk();}catch{this.logger.error('SHIFT_VIDEO_VOICE_MONITOR_RETRY');}finally{this.talkWorking=false;}}
  });
