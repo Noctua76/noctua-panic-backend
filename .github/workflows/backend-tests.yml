@@ -151,7 +151,7 @@ jobs:
           npm ci --prefix "$AEGIS_VIDEO_GUARD_SOURCE" --no-audit --no-fund
           npm run build:video --prefix "$AEGIS_VIDEO_GUARD_SOURCE"
           git clone --quiet https://github.com/Noctua76/aegis-link-dashboard.git "$AEGIS_VIDEO_DASHBOARD_SOURCE"
-          git -C "$AEGIS_VIDEO_DASHBOARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && '3e2685998093d52bc8d0ea63e7c4894d56800af9' || '55c862f63c048cb16f6c36b8fd753665d50fa094' }}
+          git -C "$AEGIS_VIDEO_DASHBOARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && '3e2685998093d52bc8d0ea63e7c4894d56800af9' || '39d73a9c8a9eb9dc87406c1749a48bc8f1d531e8' }}
           npm ci --prefix "$AEGIS_VIDEO_DASHBOARD_SOURCE" --no-audit --no-fund
       - name: Verify pinned official local SFU test binary
         run: |
