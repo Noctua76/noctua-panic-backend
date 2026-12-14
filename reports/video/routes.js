@@ -3,10 +3,11 @@ const express=require('express');const {Pool}=require('pg');
 const {runtimeDatabaseOptions}=require('../../security/database-tls');
 const {createSupabaseShiftVideoStorage}=require('../../storage/supabase-storage');
 const {createLiveKitProvider}=require('./livekit');const {ShiftReportVideoService}=require('./service');
+const {createInboxHints}=require('./inbox-hints');
 const {CHUNK_BYTES,admin,guardIdentity}=require('./contract');
 function createShiftReportVideoRuntime({pool,requireAuth,requireGuardAuth,keysFactory,storageFactory,liveFactory,validate,logger=console}){
- const ownsPool=!pool;pool=pool||new Pool({...runtimeDatabaseOptions(),max:2,connectionTimeoutMillis:1500,idleTimeoutMillis:15000,query_timeout:6000,application_name:'aegis-shift-video'});
- let storage,live;const service=new ShiftReportVideoService({pool,keysFactory,storageFactory:storageFactory||(()=>storage||(storage=createSupabaseShiftVideoStorage())),liveFactory:liveFactory||(()=>live||(live=createLiveKitProvider())),validate,logger});const router=express.Router();
+ const ownsPool=!pool;pool=pool||new Pool({...runtimeDatabaseOptions(),max:4,connectionTimeoutMillis:1500,idleTimeoutMillis:15000,query_timeout:6000,application_name:'aegis-shift-video'});
+ let storage,live;const service=new ShiftReportVideoService({pool,keysFactory,storageFactory:storageFactory||(()=>storage||(storage=createSupabaseShiftVideoStorage())),liveFactory:liveFactory||(()=>live||(live=createLiveKitProvider())),validate,logger});const router=express.Router(),hints=createInboxHints(pool,logger);
  router.use(['/guard/shift-report-video','/shift-reports/video','/shift-reports/:id/video'],(_req,res,next)=>{res.set('Cache-Control','no-store, private');res.set('Pragma','no-cache');res.set('X-Content-Type-Options','nosniff');next();});
  const action=fn=>async(req,res)=>{try{return res.json({status:'ok',...await fn(req)});}catch(e){const status=e.statusCode||503;return res.status(status).json({status:'error',code:e.statusCode?e.code:'VIDEO_UNAVAILABLE',message:e.statusCode?e.code:'Video is temporarily unavailable'});}};
  router.get('/guard/shift-report-video/config',requireGuardAuth,action(async r=>({config:await service.config(r.guard)})));
@@ -19,13 +20,18 @@ function createShiftReportVideoRuntime({pool,requireAuth,requireGuardAuth,keysFa
  router.patch('/guard/shift-report-video/captures/:id/upload',requireGuardAuth,async(req,res,next)=>{try{guardIdentity(req.guard);next();}catch(e){next(e);}},express.raw({type:'application/offset+octet-stream',limit:CHUNK_BYTES}),action(async r=>({capture:await service.append(r.guard,r.params.id,r.headers['upload-offset'],r.body)})));
  router.post('/guard/shift-report-video/captures/:id/complete',requireGuardAuth,action(async r=>({capture:await service.finalize(r.guard,r.params.id)})));
  router.get('/shift-reports/video/config',requireAuth,action(async r=>{const company=Number(r.auth.effective_company_id);const p=await service.policy(company);return{enabled:p.enabled===true,live_enabled:p.enabled&&p.live_enabled===true};}));
+ router.get('/shift-reports/video/inbox',requireAuth,action(r=>service.inbox(r.auth,r.query.after)));
+ router.get('/shift-reports/video/hints',requireAuth,(req,res)=>hints.serve(req,res));
+ router.post('/shift-reports/video/leases/:id/viewed',requireAuth,action(r=>service.firstView(r.auth,r.params.id,r.body||{})));
  router.get('/shift-reports/video/live',requireAuth,action(r=>service.listLive(r.auth)));
  router.post('/shift-reports/video/captures/:id/live-access',requireAuth,action(r=>service.watch(r.auth,r.params.id)));
+ router.post('/shift-reports/video/leases/:id/talk',requireAuth,action(r=>service.talk(r.auth,r.params.id)));
+ router.delete('/shift-reports/video/leases/:id/talk',requireAuth,action(r=>service.releaseTalk(r.auth,r.params.id)));
  router.post('/shift-reports/video/leases/:id/renew',requireAuth,action(r=>service.renew(r.auth,r.params.id)));
  router.delete('/shift-reports/video/leases/:id',requireAuth,action(r=>service.closeLease(r.auth,r.params.id)));
- router.get('/shift-reports/:id/video',requireAuth,action(async r=>({video:await service.metadata(r.auth,r.params.id)})));
- router.get('/shift-reports/:id/video/content',requireAuth,async(req,res)=>{try{const file=await service.playback(req.auth,req.params.id);res.set('Content-Type',file.mime);res.set('Content-Disposition',`inline; filename="Aegis-Shift-Video-${file.id}.${file.mime==='video/mp4'?'mp4':'webm'}"`);res.set('Content-Security-Policy',"default-src 'none'; sandbox");res.send(file.data);}catch(e){res.status(e.statusCode||503).json({status:'error',code:e.statusCode?e.code:'VIDEO_UNAVAILABLE'});}});
+ router.get('/shift-reports/:id/video',requireAuth,action(async r=>{const videos=await service.metadataAll(r.auth,r.params.id);return{video:videos[0]||null,videos};}));
+ router.get('/shift-reports/:id/video/content',requireAuth,async(req,res)=>{try{const file=await service.playback(req.auth,req.params.id,req.query.capture_id,req.query.disposition==='attachment');res.set('Content-Type',file.mime);res.set('Content-Disposition',`${req.query.disposition==='attachment'?'attachment':'inline'}; filename="Aegis-Shift-Video-${file.id}.${file.mime==='video/mp4'?'mp4':'webm'}"`);res.set('Content-Security-Policy',"default-src 'none'; sandbox");res.send(file.data);}catch(e){res.status(e.statusCode||503).json({status:'error',code:e.statusCode?e.code:'VIDEO_UNAVAILABLE'});}});
  router.use((e,_req,res,_next)=>res.status(e.statusCode||e.status||400).json({status:'error',code:e.type==='entity.too.large'?'VIDEO_CHUNK_LIMIT':e.statusCode?e.code:'VIDEO_INVALID_REQUEST'}));
- return{router,service,start:()=>service.start(),stop:async()=>{service.stop();if(ownsPool)await pool.end();}};
+ return{router,service,start:()=>service.start(),stop:async()=>{service.stop();await hints.stop();if(ownsPool)await pool.end();}};
 }
 module.exports={createShiftReportVideoRuntime};
