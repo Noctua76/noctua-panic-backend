@@ -97,6 +97,10 @@ jobs:
           NODE
 
   shift-video-browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        client: [current, legacy]
     runs-on: ubuntu-latest
     timeout-minutes: 8
     services:
@@ -129,11 +133,11 @@ jobs:
       - name: Fetch immutable matching Guard and Dashboard candidates
         run: |
           git clone --quiet https://github.com/Noctua76/noctua-panic-webapp.git "$AEGIS_VIDEO_GUARD_SOURCE"
-          git -C "$AEGIS_VIDEO_GUARD_SOURCE" checkout --quiet e87ca26db713c78d54ba1ea61c984942d3e31e14
+          git -C "$AEGIS_VIDEO_GUARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && 'e87ca26db713c78d54ba1ea61c984942d3e31e14' || '1f30f1719eac138d54de40faaf1d76b4a2893b06' }}
           npm ci --prefix "$AEGIS_VIDEO_GUARD_SOURCE" --no-audit --no-fund
           npm run build:video --prefix "$AEGIS_VIDEO_GUARD_SOURCE"
           git clone --quiet https://github.com/Noctua76/aegis-link-dashboard.git "$AEGIS_VIDEO_DASHBOARD_SOURCE"
-          git -C "$AEGIS_VIDEO_DASHBOARD_SOURCE" checkout --quiet 3e2685998093d52bc8d0ea63e7c4894d56800af9
+          git -C "$AEGIS_VIDEO_DASHBOARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && '3e2685998093d52bc8d0ea63e7c4894d56800af9' || '224bcf17fc6ba2b08eb8e5f6b67420b7497b74cb' }}
           npm ci --prefix "$AEGIS_VIDEO_DASHBOARD_SOURCE" --no-audit --no-fund
       - name: Verify pinned official local SFU test binary
         run: |
@@ -142,11 +146,17 @@ jobs:
           echo '9e1e8fccab70d0b5c0c9a507e94d0935fa8aead7aeef9bb4140a1127a1af793b  /tmp/aegis-livekit.tar.gz' | sha256sum --check
           tar -xzf /tmp/aegis-livekit.tar.gz -C /tmp/aegis-livekit
       - name: Actual synthetic camera, WebRTC, private recovery and playback
-        run: timeout 180s node security-tests/shift-video.browser.cjs
+        run: |
+          if [ "${{ matrix.client }}" = legacy ]; then
+            timeout 180s node security-tests/shift-video-legacy.browser.cjs
+          else
+            timeout 180s node security-tests/shift-video.browser.cjs
+            AEGIS_VIDEO_MICROPHONE=true timeout 180s node security-tests/shift-video.browser.cjs
+          fi
       - name: Preserve synthetic acceptance screenshots and diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: shift-video-browser-${{ github.sha }}
+          name: shift-video-browser-${{ matrix.client }}-${{ github.sha }}
           path: /tmp/aegis-video-evidence
           retention-days: 14
