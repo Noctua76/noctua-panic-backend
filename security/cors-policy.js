@@ -55,7 +55,7 @@ function createCorsOptions(env = process.env) {
       callback(error);
     },
     methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
+    allowedHeaders: ["Content-Type", "Authorization", "Upload-Offset"],
     optionsSuccessStatus: 204,
     maxAge: 600,
   };
