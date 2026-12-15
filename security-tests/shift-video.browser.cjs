@@ -169,6 +169,8 @@ async function main(){
   assert.equal(await gp.evaluate(()=>shiftVideoController.recorder.state),'recording');assert.equal(await dp.$eval('.shift-live-dialog video',v=>v.videoWidth>0),true);
   checks.push('LiveKit audio, recording notices, explicit administrator microphone, exclusive speaker handoff and uninterrupted Guard video');
  }
+ // The second Dashboard has completed its multi-user checks. Later steps only use the primary viewer.
+ await secondContext.close();
  let continuationId;
  if(resilience){
   console.log('STAGE_MIXER_FAILURE');
@@ -237,6 +239,8 @@ async function main(){
  for(const token of['SYNTHETIC-FOREIGN','SYNTHETIC-NO-VIDEO','SYNTHETIC-PREVIEW','EXPIRED'])for(const endpoint of['/shift-reports/video/captures/'+capture+'/live-access','/shift-reports/'+report.id+'/video/content']){const r=await fetch(apiUrl+endpoint,{method:endpoint.endsWith('live-access')?'POST':'GET',headers:{Authorization:'Bearer '+token}});assert.ok([401,403,404].includes(r.status),token+' '+endpoint+' '+r.status);}checks.push('Separate live and playback reject foreign tenant, missing permission, Preview Access and expired session');
  listUnavailable=true;await dp.waitForFunction(()=>document.querySelector('.shift-live-section')?.textContent.includes('Η κατάσταση μετάδοσης δεν είναι επιβεβαιωμένη.'),{timeout:10000});assert.equal(await dp.$('.shift-video-badge.is-live'),null);if(recordOnly)assert.doesNotMatch(await dp.$eval('.shift-live-section',e=>e.textContent),/Δεν υπάρχει ενεργή ζωντανή λήψη/);listUnavailable=false;checks.push('Unavailable telemetry is Unknown, never confirmed Live or a confirmed empty list');
  await pool.query('UPDATE admin_sessions SET is_active=false WHERE id=1');await dp.waitForFunction(()=>!document.querySelector('.shift-stored-video video'),{timeout:10000});checks.push('Playback is cleared after session revocation; no cached media remains visible');
+ const leaseClosures = requests.filter(r => r.method === 'DELETE' && /^\/shift-reports\/video\/leases\/[^/]+$/.test(r.path));
+ assert.equal(new Set(leaseClosures.map(r => r.actor + ' ' + r.path)).size, leaseClosures.length, 'Viewer leases close once');
  const profile=requestProfile();
  fs.writeFileSync(path.join(output,'requests.json'),JSON.stringify({total:requests.length,profile,requests},null,2));
  console.log('SHIFT_VIDEO_REQUEST_PROFILE '+JSON.stringify({total:requests.length,profile}));
