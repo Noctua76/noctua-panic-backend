@@ -12,11 +12,22 @@ const recordOnly=process.env.AEGIS_VIDEO_RECORD_ONLY==='true';
 const resilience=process.env.AEGIS_VIDEO_RESILIENCE==='true';
 const conversation=!recordOnly&&(microphone||process.env.AEGIS_VIDEO_ADMIN_ONLY==='true');
 const guardTone=439,adminTone=997;
+const requestStart=Date.now();
 const checks=[],children=[],servers=[];let pool,adminPool,database,browser,viewerBrowser,vite,runtime;const errors=[],requests=[];
 const guard={company_id:1,site_id:1,guard_id:1,session_id:1,access_mode:'standard'};
 const permissions=['shift_reports.live_talk','dashboard.view','shift_reports.read','shift_reports.acknowledge','shift_reports.view','shift_reports.live_view','shift_reports.video_view','exports.view','sites.view','guards.view'];
 const auth={effective_company_id:1,company_id:1,user_id:1,session_id:1,access_mode:'standard',authorization_version:1,permissions};
 let uploadBlocked=false,listUnavailable=false,stage='initial',reservationGate=null,reservationEntered=false;
+function requestProfile() {
+ const counts = new Map();
+ for (const { actor, method, path } of requests) {
+  const route = path.replace(/\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=\/|$)/gi, '/:id')
+   .replace(/\/\d+(?=\/|$)/g, '/:id');
+  const key = actor + ' ' + method + ' ' + route;
+  counts.set(key, (counts.get(key) || 0) + 1);
+ }
+ return Object.fromEntries([...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])));
+}
 async function bounded(promise,label,ms=20000){stage=label;console.log('STAGE_'+label);let timer;try{return await Promise.race([promise,new Promise((_,no)=>timer=setTimeout(()=>no(Error('STAGE_DEADLINE_'+label)),ms))]);}finally{clearTimeout(timer);}}
 function storage(){const sessions=new Map(),objects=new Map();return{objects,assertReady:async()=>{},begin:async(p,n)=>{const u='https://synthetic-storage.invalid/'+crypto.randomUUID();sessions.set(u,{p,n,b:Buffer.alloc(0)});return u;},offset:async u=>sessions.get(u).b.length,append:async(u,offset,b)=>{if(uploadBlocked){const e=Error('VIDEO_STORAGE_UNAVAILABLE');e.code=e.message;e.statusCode=503;throw e;}const s=sessions.get(u);assert.equal(offset,s.b.length);s.b=Buffer.concat([s.b,b]);if(s.b.length===s.n)objects.set(s.p,s.b);return s.b.length;},info:async p=>objects.has(p)?{size:objects.get(p).length}:null,download:async p=>objects.get(p),remove:async p=>objects.delete(p)};}
 const listen=app=>new Promise(r=>{const s=app.listen(0,'127.0.0.1',()=>r(s));servers.push(s);});
@@ -78,7 +89,8 @@ async function main(){
  const pair=crypto.generateKeyPairSync('rsa',{modulusLength:3072}),entry={id:'synthetic-video',publicKey:pair.publicKey.export({type:'spki',format:'pem'}),privateKey:pair.privateKey.export({type:'pkcs8',format:'pem'}),integrityKey:crypto.randomBytes(32).toString('base64')};const keys=new Keyring([entry],entry.id),store=storage();
  const requireGuardAuth=(r,res,next)=>{if(r.headers.authorization!=='Bearer SYNTHETIC-GUARD')return res.status(401).json({code:'UNAUTHORIZED'});r.guard=guard;next();};
  const requireAuth=async(r,res,next)=>{const token=r.headers.authorization;if(!['Bearer SYNTHETIC-ADMIN','Bearer SYNTHETIC-FOREIGN','Bearer SYNTHETIC-NO-VIDEO','Bearer SYNTHETIC-PREVIEW','Bearer SYNTHETIC-ADMIN-B'].includes(token))return res.status(401).json({code:'UNAUTHORIZED'});const state=(await pool.query('SELECT is_active FROM admin_sessions WHERE id=1')).rows[0];if(!state.is_active)return res.status(401).json({code:'UNAUTHORIZED'});r.auth={...auth,...(token.endsWith('ADMIN-B')?{user_id:2,session_id:2}:{}),...(token.endsWith('FOREIGN')?{effective_company_id:2}:{}),...(token.endsWith('NO-VIDEO')?{permissions:['shift_reports.view','exports.view']}:{}),...(token.endsWith('PREVIEW')?{access_mode:'read_only'}:{})};next();};
- const app=express();app.use(cors());app.use(express.json());app.use(async(r,res,n)=>{requests.push({method:r.method,path:r.path});if(reservationGate&&r.method==='POST'&&r.path==='/guard/shift-report-video/captures'){reservationEntered=true;await reservationGate;}if(listUnavailable&&['/shift-reports/video/live','/shift-reports/video/inbox'].includes(r.path))return res.status(503).json({code:'SYNTHETIC_TELEMETRY_UNAVAILABLE'});n();});
+ const app=express();app.use(cors());app.use(express.json());app.use(async(r,res,n)=>{const actor = ({'Bearer SYNTHETIC-GUARD':'guard','Bearer SYNTHETIC-ADMIN':'admin A','Bearer SYNTHETIC-ADMIN-B':'admin B'})[r.headers.authorization] || 'scope check';
+ requests.push({actor,method:r.method,path:r.path,elapsedMs:Date.now()-requestStart});if(reservationGate&&r.method==='POST'&&r.path==='/guard/shift-report-video/captures'){reservationEntered=true;await reservationGate;}if(listUnavailable&&['/shift-reports/video/live','/shift-reports/video/inbox'].includes(r.path))return res.status(503).json({code:'SYNTHETIC_TELEMETRY_UNAVAILABLE'});n();});
  runtime=createShiftReportVideoRuntime({pool,requireAuth,requireGuardAuth,keysFactory:()=>keys,storageFactory:()=>store,liveFactory:()=>provider,logger:{error:code=>errors.push(code)}});app.use(runtime.router);app.get('/auth/context',requireAuth,(r,res)=>res.json({auth:{...r.auth,id:r.auth.user_id,username:'synthetic.supervisor',full_name:'Synthetic Supervisor',role:'supervisor',company_name:'Synthetic ALD',effective_company_name:'Synthetic ALD',must_change_password:false}}));app.post('/admin/heartbeat',requireAuth,(_r,res)=>res.json({status:'ok'}));app.get('/admin/active',requireAuth,(_r,res)=>res.json({admins:[]}));app.get('/guards/active',requireAuth,(_r,res)=>res.json({status:'ok',guards:[],operational:{status:'ready',guards:[],coverage:{status:'no_known_ambiguity',ambiguous_patrols:0}}}));app.get('/sites',requireAuth,(_r,res)=>res.json({status:'ok',sites:[{id:1,name:'Synthetic ALD Test Site'}]}));app.get('/guards',requireAuth,(_r,res)=>res.json({guards:[{id:1,site_id:1,full_name:'Synthetic Guard Alpha'}]}));
  app.get('/dashboard/metrics',requireAuth,(_r,res)=>res.json({activeIncidents:0,alertsToday:0,responseTime:'—',guardsOnDuty:0}));app.get('/dashboard/incident-timeline',requireAuth,(_r,res)=>res.json({status:'normal'}));app.get('/guards/live-locations',requireAuth,(_r,res)=>res.json({status:'ok',locations:[]}));app.get('/guards/shifts/history',requireAuth,(_r,res)=>res.json({status:'ok',sessions:[]}));
  app.use(createShiftReportsRouter({pool,requireAuth,requireGuardAuth,videoService:runtime.service,storage:{upload:async()=>{},remove:async()=>{},download:async()=>fs.readFileSync(path.join(output,'synthetic-photo.png')),createSignedUrl:async()=> 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZkAAA AABJRU5ErkJggg=='.replaceAll(' ','')},puppeteer:{launch:options=>puppeteer.launch({...options,executablePath:process.env.CHROMIUM_PATH||puppeteer.executablePath()})}}));const api=await listen(app),apiUrl='http://127.0.0.1:'+api.address().port;
@@ -147,7 +159,8 @@ async function main(){
    assert.ok(restored.rows[0].audio_interruptions.some(gap=>gap.reason==='NETWORK'&&gap.end_ms>gap.start_ms));
    checks.push('Network interruption during simultaneous speech: local recorder keeps writing, administrator microphone ends, talk returns with explicit activation and a persisted gap');
   }
-  await dp2.click('.nyra-message-live .nyra-view');await dp2.waitForFunction(()=>document.querySelector('.shift-live-dialog video')?.videoWidth>0);
+  const secondViewerAction = await dp2.waitForSelector('.nyra-message-live .nyra-view');
+  await secondViewerAction.click();await dp2.waitForFunction(()=>document.querySelector('.shift-live-dialog video')?.videoWidth>0);
   await dp2.click('.shift-live-dialog button[aria-pressed]');await dp2.waitForFunction(()=>document.querySelector('.shift-live-dialog')?.textContent.includes('Άλλος διαχειριστής'));
   assert.equal((await pool.query('SELECT voice_user_id FROM shift_report_video_captures WHERE id=$1',[capture])).rows[0].voice_user_id,1);
   await dp.click('.shift-live-dialog button[aria-pressed="true"]');await gp.waitForFunction(()=>!shiftVideoController.remoteVoiceTrack);
@@ -157,6 +170,8 @@ async function main(){
   assert.equal(await gp.evaluate(()=>shiftVideoController.recorder.state),'recording');assert.equal(await dp.$eval('.shift-live-dialog video',v=>v.videoWidth>0),true);
   checks.push('LiveKit audio, recording notices, explicit administrator microphone, exclusive speaker handoff and uninterrupted Guard video');
  }
+ // The second Dashboard has completed its multi-user checks. Later steps only use the primary viewer.
+ await secondContext.close();
  let continuationId;
  if(resilience){
   console.log('STAGE_MIXER_FAILURE');
@@ -225,6 +240,11 @@ async function main(){
  for(const token of['SYNTHETIC-FOREIGN','SYNTHETIC-NO-VIDEO','SYNTHETIC-PREVIEW','EXPIRED'])for(const endpoint of['/shift-reports/video/captures/'+capture+'/live-access','/shift-reports/'+report.id+'/video/content']){const r=await fetch(apiUrl+endpoint,{method:endpoint.endsWith('live-access')?'POST':'GET',headers:{Authorization:'Bearer '+token}});assert.ok([401,403,404].includes(r.status),token+' '+endpoint+' '+r.status);}checks.push('Separate live and playback reject foreign tenant, missing permission, Preview Access and expired session');
  listUnavailable=true;await dp.waitForFunction(()=>document.querySelector('.shift-live-section')?.textContent.includes('Η κατάσταση μετάδοσης δεν είναι επιβεβαιωμένη.'),{timeout:10000});assert.equal(await dp.$('.shift-video-badge.is-live'),null);if(recordOnly)assert.doesNotMatch(await dp.$eval('.shift-live-section',e=>e.textContent),/Δεν υπάρχει ενεργή ζωντανή λήψη/);listUnavailable=false;checks.push('Unavailable telemetry is Unknown, never confirmed Live or a confirmed empty list');
  await pool.query('UPDATE admin_sessions SET is_active=false WHERE id=1');await dp.waitForFunction(()=>!document.querySelector('.shift-stored-video video'),{timeout:10000});checks.push('Playback is cleared after session revocation; no cached media remains visible');
+ const leaseClosures = requests.filter(r => r.method === 'DELETE' && /^\/shift-reports\/video\/leases\/[^/]+$/.test(r.path));
+ assert.equal(new Set(leaseClosures.map(r => r.actor + ' ' + r.path)).size, leaseClosures.length, 'Viewer leases close once');
+ const profile=requestProfile();
+ fs.writeFileSync(path.join(output,'requests.json'),JSON.stringify({total:requests.length,profile,requests},null,2));
+ console.log('SHIFT_VIDEO_REQUEST_PROFILE '+JSON.stringify({total:requests.length,profile}));
  assert.deepEqual(errors,[]);assert.ok(requests.length<450,'Unexpected repeated requests: '+requests.length);assert.ok(requests.every(r=>!/(alert|panic|sms|voice|openai|push)/i.test(r.path)));fs.writeFileSync(path.join(output,'acceptance.json'),JSON.stringify({pass:true,recordOnly,microphone,sourceHeads:{backend:execFileSync('git',['-C',root,'rev-parse','HEAD'],{encoding:'utf8'}).trim(),guard:execFileSync('git',['-C',guardRoot,'rev-parse','HEAD'],{encoding:'utf8'}).trim(),dashboard:execFileSync('git',['-C',dashboardRoot,'rev-parse','HEAD'],{encoding:'utf8'}).trim()},webRtcVerified:!recordOnly,checks,chromium:await browser.version(),syntheticOnly:true,externalProviderCalls:0,physicalPhoneAcceptance:'PENDING_OWNER_ALD',requests:requests.length},null,2));console.log('SHIFT_VIDEO_BROWSER_PASS '+JSON.stringify(checks));
 }
-main().catch(e=>{console.error(e.stack);fs.mkdirSync(output,{recursive:true});fs.writeFileSync(path.join(output,'failure.json'),JSON.stringify({stage,error:e.message,errors,requests:requests.slice(-25)},null,2));process.exitCode=1;}).finally(async()=>{await runtime?.stop();await Promise.race([browser?.close().catch(()=>{}),new Promise(r=>setTimeout(r,5000))]);browser?.process()?.kill('SIGTERM');await Promise.race([viewerBrowser?.close().catch(()=>{}),new Promise(r=>setTimeout(r,5000))]);viewerBrowser?.process()?.kill('SIGTERM');await vite?.close().catch(()=>{});for(const s of servers)await new Promise(r=>{s.closeAllConnections();s.close(r);});for(const p of children){p.kill('SIGTERM');}await pool?.end();if(database)await adminPool?.query('DROP DATABASE '+database).catch(()=>{});await adminPool?.end();});
+main().catch(e=>{console.error(e.stack);fs.mkdirSync(output,{recursive:true});fs.writeFileSync(path.join(output,'failure.json'),JSON.stringify({stage,error:e.message,errors,profile:requestProfile(),requests:requests.slice(-25)},null,2));process.exitCode=1;}).finally(async()=>{await runtime?.stop();await Promise.race([browser?.close().catch(()=>{}),new Promise(r=>setTimeout(r,5000))]);browser?.process()?.kill('SIGTERM');await Promise.race([viewerBrowser?.close().catch(()=>{}),new Promise(r=>setTimeout(r,5000))]);viewerBrowser?.process()?.kill('SIGTERM');await vite?.close().catch(()=>{});for(const s of servers)await new Promise(r=>{s.closeAllConnections();s.close(r);});for(const p of children){p.kill('SIGTERM');}await pool?.end();if(database)await adminPool?.query('DROP DATABASE '+database).catch(()=>{});await adminPool?.end();});

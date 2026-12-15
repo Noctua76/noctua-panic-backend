@@ -147,11 +147,11 @@ jobs:
       - name: Fetch immutable matching Guard and Dashboard candidates
         run: |
           git clone --quiet https://github.com/Noctua76/noctua-panic-webapp.git "$AEGIS_VIDEO_GUARD_SOURCE"
-          git -C "$AEGIS_VIDEO_GUARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && 'e87ca26db713c78d54ba1ea61c984942d3e31e14' || '50f156936c95322b1a02bdd0ba84a834e6ceb1b7' }}
+          git -C "$AEGIS_VIDEO_GUARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && 'e87ca26db713c78d54ba1ea61c984942d3e31e14' || 'ef6d17d0b3d283984db3c6c8dab4976d6e26af2b' }}
           npm ci --prefix "$AEGIS_VIDEO_GUARD_SOURCE" --no-audit --no-fund
           npm run build:video --prefix "$AEGIS_VIDEO_GUARD_SOURCE"
           git clone --quiet https://github.com/Noctua76/aegis-link-dashboard.git "$AEGIS_VIDEO_DASHBOARD_SOURCE"
-          git -C "$AEGIS_VIDEO_DASHBOARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && '3e2685998093d52bc8d0ea63e7c4894d56800af9' || 'beaabef5bd737afaecd63ed7569c2ab67912eb3c' }}
+          git -C "$AEGIS_VIDEO_DASHBOARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && '3e2685998093d52bc8d0ea63e7c4894d56800af9' || '0cc76733120d4c93d840eb236e141a01e6930af7' }}
           npm ci --prefix "$AEGIS_VIDEO_DASHBOARD_SOURCE" --no-audit --no-fund
       - name: Verify pinned official local SFU test binary
         run: |

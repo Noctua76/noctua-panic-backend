@@ -8845,132 +8845,101 @@ app.post(
   "/incidents/:id/resolve",
   requireAuth,
   async (req, res) => {
+    const incidentId = Number(req.params.id);
+    if (!Number.isSafeInteger(incidentId) || incidentId <= 0) {
+      return res.status(400).json({ status: "error", message: "Invalid incident id" });
+    }
+
+    const approvedBy = req.auth.username;
+    if (!approvedBy) {
+      return res.status(403).json({ status: "error", code: "PERMISSION_DENIED" });
+    }
+
+    const fields = [
+      "supervisor_notified", "supervisor_name", "supervisor_notes",
+      "guard_contacted", "guard_contacted_name", "guard_notes",
+      "residence_contacted", "residence_contacted_name", "residence_notes",
+      "admin_notes",
+    ];
+    const values = fields.map(field => req.body?.[field] ?? null);
+    if (values.some((value, index) => value !== null &&
+        typeof value !== (fields[index].endsWith("_notified") || fields[index].endsWith("_contacted") ? "boolean" : "string"))) {
+      return res.status(400).json({ status: "error", code: "INVALID_INCIDENT_RESOLUTION" });
+    }
+
+    let client;
     try {
-      const incidentId = Number(req.params.id);
-      const tenantBypass =
-        false;
+      client = await pool.connect();
+      await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      // Serializes resolution attempts for the incident and keeps its tenant assignment stable.
+      const { rows: [incident] } = await client.query(
+        `SELECT i.status, s.status AS site_status
+         FROM incidents i
+         JOIN sites s ON s.id = i.site_id
+         WHERE i.id = $1 AND s.company_id = $2
+         FOR UPDATE OF i FOR SHARE OF s`,
+        [incidentId, req.auth.effective_company_id]
+      );
 
-      if (
-        !Number.isInteger(incidentId) ||
-        incidentId <= 0
-      ) {
-        return res.status(400).json({
-          status: "error",
-          message: "Invalid incident id",
+      if (!incident || incident.site_status === "archived") {
+        await client.query("ROLLBACK");
+        if (incident) return archivedSiteResponse(res);
+        return res.status(404).json({ status: "error", message: "Incident not found" });
+      }
+
+      if (incident.status === "resolved") {
+        // A lost response can be retried using the same authenticated operator and details.
+        const { rows: [last] } = await client.query(
+          `SELECT supervisor_notified, supervisor_name, supervisor_notes,
+                  guard_contacted, guard_contacted_name, guard_notes,
+                  residence_contacted, residence_contacted_name, residence_notes,
+                  admin_notes, approved_by
+           FROM incident_resolution_actions
+           WHERE incident_id = $1
+           ORDER BY approved_at DESC NULLS LAST, id DESC
+           LIMIT 1`,
+          [incidentId]
+        );
+        await client.query("COMMIT");
+        if (last?.approved_by === approvedBy && fields.every((field, index) => last[field] === values[index])) {
+          return res.json({ status: "ok", message: "Incident resolved", incident_id: incidentId, already_applied: true });
+        }
+        return res.status(409).json({
+          status: "error", code: "INCIDENT_ALREADY_RESOLVED", incident_id: incidentId,
+          message: "This incident has already been resolved.",
         });
       }
 
-      const incidentResult = await pool.query(
-        `
-        SELECT
-          i.id
-        FROM incidents i
-        INNER JOIN sites s
-          ON s.id = i.site_id
-        WHERE i.id = $1
-          AND (
-            $2::boolean IS FALSE
-            AND s.company_id = $3
-          )
-        `,
-        [
-          incidentId,
-          tenantBypass,
-          req.auth.effective_company_id,
-        ]
-      );
-
-      if (incidentResult.rows.length === 0) {
-        return res.status(404).json({
-          status: "error",
-          message: "Incident not found",
-        });
+      if (!["active", "in_progress"].includes(incident.status)) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ status: "error", code: "INCIDENT_NOT_OPEN", message: "This incident is not open." });
       }
 
-      const {
-        supervisor_notified,
-        supervisor_name,
-        supervisor_notes,
-
-        guard_contacted,
-        guard_contacted_name,
-        guard_notes,
-
-        residence_contacted,
-        residence_contacted_name,
-        residence_notes,
-
-        admin_notes,
-        approved_by,
-      } = req.body;
-
-      await pool.query(
-        `
-        INSERT INTO incident_resolution_actions (
-          incident_id,
-          supervisor_notified,
-          supervisor_name,
-          supervisor_notes,
-          guard_contacted,
-          guard_contacted_name,
-          guard_notes,
-          residence_contacted,
-          residence_contacted_name,
-          residence_notes,
-          admin_notes,
-          approved_by,
-          approved_at
-        )
-        VALUES (
-          $1,$2,$3,$4,
-          $5,$6,$7,
-          $8,$9,$10,
-          $11,$12,
-          NOW()
-        )
-        `,
-        [
-          incidentId,
-
-          supervisor_notified,
-          supervisor_name,
-          supervisor_notes,
-
-          guard_contacted,
-          guard_contacted_name,
-          guard_notes,
-
-          residence_contacted,
-          residence_contacted_name,
-          residence_notes,
-
-          admin_notes,
-          approved_by,
-        ]
+      await client.query(
+        `INSERT INTO incident_resolution_actions (
+           incident_id, supervisor_notified, supervisor_name, supervisor_notes,
+           guard_contacted, guard_contacted_name, guard_notes,
+           residence_contacted, residence_contacted_name, residence_notes,
+           admin_notes, approved_by, approved_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())`,
+        [incidentId, ...values, approvedBy]
       );
-
-      await pool.query(
-        `
-        UPDATE incidents
-        SET
-          status = 'resolved',
-          resolved_time = NOW()
-        WHERE id = $1
-        `,
+      const update = await client.query(
+        "UPDATE incidents SET status = 'resolved', resolved_time = NOW() WHERE id = $1",
         [incidentId]
       );
+      if (update.rowCount !== 1) throw new Error("INCIDENT_RESOLUTION_UPDATE_FAILED");
 
-      return res.json({
-        status: "ok",
-        message: "Incident resolved",
+      await client.query("COMMIT");
+      return res.json({ status: "ok", message: "Incident resolved", incident_id: incidentId });
+    } catch (error) {
+      if (client) await client.query("ROLLBACK").catch(() => {});
+      console.error("INCIDENT_RESOLUTION_FAILED", {
+        code: /^[0-9A-Z]{5}$/.test(error?.code || "") ? error.code : "INTERNAL",
       });
-    } catch (err) {
-      console.error("BACKEND_SERVER_JS_DIAG_009", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
-
-      return res.status(500).json({
-        status: "error",
-        message: "Guard responses unavailable",
-      });
+      return res.status(500).json({ status: "error", code: "INCIDENT_RESOLUTION_FAILED", message: "Incident resolution could not be confirmed." });
+    } finally {
+      client?.release();
     }
   }
 );
