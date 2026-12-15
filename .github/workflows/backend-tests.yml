@@ -40,6 +40,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Use Node.js 20
         uses: actions/setup-node@v4
@@ -62,6 +63,15 @@ jobs:
       - name: Warm bounded PowerShell test runtime
         run: timeout 30s pwsh -NoLogo -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
 
+      - name: Warm bounded Chromium PDF runtime
+        run: |
+          node <<'NODE'
+          (async()=>{
+            const browser=await require('puppeteer').launch({headless:true,executablePath:process.env.CHROMIUM_PATH,timeout:30000,args:['--no-sandbox','--disable-dev-shm-usage']});
+            try{const page=await browser.newPage();await page.setContent('<p>Synthetic PDF runtime readiness</p>');const bytes=await page.pdf({format:'A4'});if(bytes.length<100)throw Error('PDF_RUNTIME_UNAVAILABLE');console.log('CHROMIUM_PDF_RUNTIME_READY');}finally{await browser.close();}
+          })().catch(()=>process.exit(1));
+          NODE
+
       - name: Run test suite
         run: npm test -- --test-concurrency=2
 
@@ -70,6 +80,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Build runtime image without build secrets
         run: docker build --tag aegis-questionnaire-review .
       - name: Verify image builds with both history transports offline
@@ -97,6 +109,10 @@ jobs:
           NODE
 
   shift-video-browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        client: [current, legacy, camera-only, admin-only, resilience]
     runs-on: ubuntu-latest
     timeout-minutes: 8
     services:
@@ -120,6 +136,8 @@ jobs:
       AEGIS_VIDEO_SCREENSHOTS: /tmp/aegis-video-evidence
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -129,11 +147,11 @@ jobs:
       - name: Fetch immutable matching Guard and Dashboard candidates
         run: |
           git clone --quiet https://github.com/Noctua76/noctua-panic-webapp.git "$AEGIS_VIDEO_GUARD_SOURCE"
-          git -C "$AEGIS_VIDEO_GUARD_SOURCE" checkout --quiet e87ca26db713c78d54ba1ea61c984942d3e31e14
+          git -C "$AEGIS_VIDEO_GUARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && 'e87ca26db713c78d54ba1ea61c984942d3e31e14' || '50f156936c95322b1a02bdd0ba84a834e6ceb1b7' }}
           npm ci --prefix "$AEGIS_VIDEO_GUARD_SOURCE" --no-audit --no-fund
           npm run build:video --prefix "$AEGIS_VIDEO_GUARD_SOURCE"
           git clone --quiet https://github.com/Noctua76/aegis-link-dashboard.git "$AEGIS_VIDEO_DASHBOARD_SOURCE"
-          git -C "$AEGIS_VIDEO_DASHBOARD_SOURCE" checkout --quiet 3e2685998093d52bc8d0ea63e7c4894d56800af9
+          git -C "$AEGIS_VIDEO_DASHBOARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && '3e2685998093d52bc8d0ea63e7c4894d56800af9' || 'beaabef5bd737afaecd63ed7569c2ab67912eb3c' }}
           npm ci --prefix "$AEGIS_VIDEO_DASHBOARD_SOURCE" --no-audit --no-fund
       - name: Verify pinned official local SFU test binary
         run: |
@@ -142,11 +160,18 @@ jobs:
           echo '9e1e8fccab70d0b5c0c9a507e94d0935fa8aead7aeef9bb4140a1127a1af793b  /tmp/aegis-livekit.tar.gz' | sha256sum --check
           tar -xzf /tmp/aegis-livekit.tar.gz -C /tmp/aegis-livekit
       - name: Actual synthetic camera, WebRTC, private recovery and playback
-        run: timeout 180s node security-tests/shift-video.browser.cjs
+        run: |
+          case "${{ matrix.client }}" in
+            legacy) timeout 180s node security-tests/shift-video-legacy.browser.cjs ;;
+            current) AEGIS_VIDEO_MICROPHONE=true timeout 180s node security-tests/shift-video.browser.cjs ;;
+            camera-only) timeout 180s node security-tests/shift-video.browser.cjs ;;
+            resilience) AEGIS_VIDEO_MICROPHONE=true AEGIS_VIDEO_RESILIENCE=true timeout 240s node security-tests/shift-video.browser.cjs ;;
+            admin-only) AEGIS_VIDEO_ADMIN_ONLY=true timeout 180s node security-tests/shift-video.browser.cjs ;;
+          esac
       - name: Preserve synthetic acceptance screenshots and diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: shift-video-browser-${{ github.sha }}
+          name: shift-video-browser-${{ matrix.client }}-${{ github.event.pull_request.head.sha || github.sha }}
           path: /tmp/aegis-video-evidence
           retention-days: 14
