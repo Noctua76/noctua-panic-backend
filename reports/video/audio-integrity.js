@@ -20,4 +20,18 @@ function readAudioInterruptions(value,maxDurationSeconds){
  });
 }
 
-module.exports={voiceReady,readAudioInterruptions};
+function mergeAudioInterruptions(previous,received){
+ const key=gap=>gap.reason+':'+gap.start_ms;
+ const merged=new Map(previous.map(gap=>[key(gap),gap]));
+ for(const gap of received){
+  const prior=merged.get(key(gap));
+  const end=prior?.end_ms;
+  const coalesced=gap.reason==='NETWORK'&&previous.filter(item=>item.reason==='NETWORK').length===15;
+  if(end!=null&&gap.end_ms===null&&!coalesced)continue;
+  merged.set(key(gap),end!=null&&gap.end_ms!==null?{...gap,end_ms:Math.max(end,gap.end_ms)}:gap);
+ }
+ if(merged.size>16)fail('VIDEO_AUDIO_INTERRUPTION_INVALID');
+ return [...merged.values()].sort((a,b)=>a.start_ms-b.start_ms);
+}
+
+module.exports={voiceReady,readAudioInterruptions,mergeAudioInterruptions};

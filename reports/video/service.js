@@ -3,7 +3,7 @@ const crypto=require('node:crypto');
 const {fail,uuid,integer,admin,guardIdentity,captureIdentity,submissionDigest,CHUNK_BYTES}=require('./contract');
 const {validateVideo}=require('./validate-media');
 const LEASE_SECONDS=15,HEARTBEAT_SECONDS=15;
-const {voiceReady,readAudioInterruptions}=require('./audio-integrity');
+const {voiceReady,readAudioInterruptions,mergeAudioInterruptions}=require('./audio-integrity');
 class ShiftReportVideoService {
  constructor({pool,keysFactory,storageFactory,liveFactory,validate=validateVideo,logger=console}){Object.assign(this,{pool,keysFactory,storageFactory,liveFactory,validate,logger});this.timer=null;this.working=false;this.finalizing=false;}
  async tx(work){const d=await this.pool.connect();try{await d.query('BEGIN');await d.query("SET LOCAL lock_timeout='1500ms'; SET LOCAL statement_timeout='5s'; SET LOCAL idle_in_transaction_session_timeout='20s'");const out=await work(d);await d.query('COMMIT');return out;}catch(e){await d.query('ROLLBACK').catch(()=>{});throw e;}finally{d.release();}}
@@ -59,9 +59,10 @@ class ShiftReportVideoService {
    const connected=state==='RECORDING'&&c.mode==='LIVE'&&p.live_enabled&&liveRoom!==null&&c.live_room_id===liveRoom;
    const priorGaps=c.audio_interruptions;
    const audioInterruptions=c.voice_allowed&&body.audio_interruptions!==undefined&&c.storage_state==='PENDING'
-    ?readAudioInterruptions(body.audio_interruptions,c.max_duration_seconds):priorGaps;
-   if(priorGaps.some(prior=>!audioInterruptions.some(next=>next.reason===prior.reason&&next.start_ms===prior.start_ms)))
-    fail('VIDEO_AUDIO_INTERRUPTION_CONFLICT',409);
+    ?mergeAudioInterruptions(priorGaps,readAudioInterruptions(body.audio_interruptions,c.max_duration_seconds)):priorGaps;
+   // A short outage can first be reported after the Guard has already rejoined.
+   const networkChanged=audioInterruptions.some(gap=>gap.reason==='NETWORK'&&
+    !priorGaps.some(prior=>prior.reason===gap.reason&&prior.start_ms===gap.start_ms&&prior.end_ms===gap.end_ms));
    const ready=connected&&c.voice_allowed&&p.voice_enabled&&body.voice_recording_ready===true&&
     !audioInterruptions.some(gap=>gap.reason==='MIXER');
    const stopped=state!=='RECORDING';
@@ -71,9 +72,9 @@ class ShiftReportVideoService {
     recording_started_at=CASE WHEN $2='RECORDING' THEN COALESCE(recording_started_at,now()) ELSE recording_started_at END,
     stopped_at=CASE WHEN $5 THEN COALESCE(stopped_at,now()) ELSE NULL END,live_cleanup_pending=live_cleanup_pending OR $5,
     voice_recording_ready=$7,voice_recording_ever_ready=voice_recording_ever_ready OR $7,audio_interruptions=$8::jsonb,
-    voice_cleanup_pending=voice_cleanup_pending OR (NOT $7 AND voice_lease_id IS NOT NULL)
+    voice_cleanup_pending=voice_cleanup_pending OR ((NOT $7 OR $9) AND voice_lease_id IS NOT NULL)
     WHERE id=$1 RETURNING *`,[c.id,state,connected?'CONNECTED':'DISCONNECTED',seq,stopped,body.audio_requested===true,
-    ready,JSON.stringify(audioInterruptions)])).rows[0];
+    ready,JSON.stringify(audioInterruptions),networkChanged])).rows[0];
    if(c.recording_state==='PREPARED'&&state==='RECORDING')await this.audit(db,c,'CAPTURE_STARTED','GUARD',g.guard_id,'state:'+seq);
    if(stopped&&c.recording_state!==state)await this.audit(db,c,state==='STOPPED'?'CAPTURE_STOPPED':'CAPTURE_INTERRUPTED','GUARD',g.guard_id,'state:'+seq);
    return n;

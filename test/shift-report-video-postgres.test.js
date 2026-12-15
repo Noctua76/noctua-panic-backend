@@ -121,10 +121,15 @@ test('video: full production schema, tenant binding, retry-safe report/upload, a
   const reconnected=await s.state(guard,c.id,{sequence:3,recording_state:'RECORDING',connection_state:'CONNECTED',voice_recording_ready:true,audio_interruptions:[{...gap,end_ms:2000}]});
   assert.equal(reconnected.voice_recording_ready,true);assert.equal(publishing.size,0);
   await s.talk(owner,lease.lease_id);assert.equal(publishing.size,1);
-  const failed=await s.state(guard,c.id,{sequence:4,recording_state:'RECORDING',connection_state:'CONNECTED',voice_recording_ready:true,audio_interruptions:[{...gap,end_ms:2000},{reason:'MIXER',start_ms:3000,end_ms:null}]});
+  const brief={reason:'NETWORK',start_ms:2400,end_ms:2600};
+  const fastRecovery=await s.state(guard,c.id,{sequence:4,recording_state:'RECORDING',connection_state:'CONNECTED',voice_recording_ready:true,audio_interruptions:[brief]});
+  assert.equal(fastRecovery.voice_recording_ready,true);assert.equal(publishing.size,0,'A gap first reported after reconnect still revokes the prior floor');
+  assert.deepEqual(fastRecovery.audio_interruptions,[{...gap,end_ms:2000},brief],'An older local snapshot cannot erase a persisted gap');
+  await s.talk(owner,lease.lease_id);
+  const failed=await s.state(guard,c.id,{sequence:5,recording_state:'RECORDING',connection_state:'CONNECTED',voice_recording_ready:true,audio_interruptions:[{reason:'MIXER',start_ms:3000,end_ms:null}]});
   assert.equal(failed.connection_state,'CONNECTED');assert.equal(failed.voice_recording_ready,false);assert.equal(publishing.size,0);
   await assert.rejects(s.talk(owner,lease.lease_id),e=>e.code==='VIDEO_VOICE_DISABLED');
-  await s.state(guard,c.id,{sequence:5,recording_state:'STOPPED',connection_state:'DISCONNECTED'});
+  await s.state(guard,c.id,{sequence:6,recording_state:'STOPPED',connection_state:'DISCONNECTED'});
  });
 
  await t.test('late exact binding beyond five minutes, multiple captures per report, retry and one ACK preserve all metadata',async()=>{
