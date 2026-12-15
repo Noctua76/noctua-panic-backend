@@ -97,7 +97,12 @@ test('video: full production schema, tenant binding, retry-safe report/upload, a
 
  await t.test('voice floor is tenant authorized, concurrent exclusive, revocation-confirmed and restart recoverable; never ends Guard video',async()=>{
   await q("UPDATE shift_report_video_policies SET voice_enabled=true,audio_enabled=true WHERE company_id=1;INSERT INTO users(id,full_name,username,password_hash,company_id,role,must_change_password) VALUES(3,'Second Tenant Supervisor','voice.supervisor','synthetic',1,'supervisor',false);INSERT INTO user_dashboard_roles(user_id,role_id) SELECT 3,id FROM dashboard_roles WHERE code='supervisor';INSERT INTO admin_sessions(id,user_id,login_time,session_token) VALUES(3,3,now(),'SYNTHETIC-VOICE')");
-  const c=await s.create(guard,{client_capture_id:crypto.randomUUID(),mode:'LIVE',capabilities:{bidirectional_voice:true}});await s.state(guard,c.id,{sequence:1,recording_state:'RECORDING',connection_state:'CONNECTED'});const b={...auth,user_id:3,session_id:3},la=await s.watch(auth,c.id),lb=await s.watch(b,c.id),publishing=new Set();let failRevoke=false;
+  const old=await s.create(guard,{client_capture_id:crypto.randomUUID(),mode:'LIVE',capabilities:{bidirectional_voice:true}});
+  assert.equal(old.voice_allowed,false);
+  await s.state(guard,old.id,{sequence:1,recording_state:'STOPPED',connection_state:'DISCONNECTED'});
+  const c=await s.create(guard,{client_capture_id:crypto.randomUUID(),mode:'LIVE',capabilities:{records_conversation:true}});
+  assert.equal(c.voice_allowed,true);await s.state(guard,c.id,{sequence:1,recording_state:'RECORDING',connection_state:'CONNECTED'});const b={...auth,user_id:3,session_id:3},la=await s.watch(auth,c.id),lb=await s.watch(b,c.id),publishing=new Set();let failRevoke=false;
+  assert.equal(la.conversation_recording,true);assert.equal(c.audio_requested,false);
   live.setTalk=async(_c,identity,enabled)=>{if(enabled){assert.equal(publishing.size,0,'only one real provider grant');publishing.add(identity);}else{if(failRevoke)throw Error('Synthetic provider outage');publishing.delete(identity);}};
   for(const denied of [{...auth,permissions:['shift_reports.view','shift_reports.live_view']},{...auth,access_mode:'read_only'},{...auth,effective_company_id:2}])await assert.rejects(s.talk(denied,la.lease_id),e=>[401,403].includes(e.statusCode));
   const results=await Promise.allSettled([s.talk(auth,la.lease_id),s.talk(b,lb.lease_id)]);assert.equal(results.filter(x=>x.status==='fulfilled').length,1);assert.equal(publishing.size,1);

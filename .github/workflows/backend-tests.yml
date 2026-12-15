@@ -147,11 +147,11 @@ jobs:
       - name: Fetch immutable matching Guard and Dashboard candidates
         run: |
           git clone --quiet https://github.com/Noctua76/noctua-panic-webapp.git "$AEGIS_VIDEO_GUARD_SOURCE"
-          git -C "$AEGIS_VIDEO_GUARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && 'e87ca26db713c78d54ba1ea61c984942d3e31e14' || '8231f7492bd93231d1ff5e019f78be619cb375bf' }}
+          git -C "$AEGIS_VIDEO_GUARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && 'e87ca26db713c78d54ba1ea61c984942d3e31e14' || '782a784cb2f48a4c593877f38dd8568e675f8d2f' }}
           npm ci --prefix "$AEGIS_VIDEO_GUARD_SOURCE" --no-audit --no-fund
           npm run build:video --prefix "$AEGIS_VIDEO_GUARD_SOURCE"
           git clone --quiet https://github.com/Noctua76/aegis-link-dashboard.git "$AEGIS_VIDEO_DASHBOARD_SOURCE"
-          git -C "$AEGIS_VIDEO_DASHBOARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && '3e2685998093d52bc8d0ea63e7c4894d56800af9' || '39d73a9c8a9eb9dc87406c1749a48bc8f1d531e8' }}
+          git -C "$AEGIS_VIDEO_DASHBOARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && '3e2685998093d52bc8d0ea63e7c4894d56800af9' || 'e49bfe88d7621db661f0fa66c404fd7e048acda0' }}
           npm ci --prefix "$AEGIS_VIDEO_DASHBOARD_SOURCE" --no-audit --no-fund
       - name: Verify pinned official local SFU test binary
         run: |
@@ -166,6 +166,7 @@ jobs:
           else
             timeout 180s node security-tests/shift-video.browser.cjs
             AEGIS_VIDEO_MICROPHONE=true timeout 180s node security-tests/shift-video.browser.cjs
+            AEGIS_VIDEO_ADMIN_ONLY=true timeout 180s node security-tests/shift-video.browser.cjs
           fi
       - name: Preserve synthetic acceptance screenshots and diagnostics
         if: always()
