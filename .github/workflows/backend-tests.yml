@@ -112,7 +112,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        client: [current, legacy]
+        client: [current, legacy, camera-only, admin-only]
     runs-on: ubuntu-latest
     timeout-minutes: 8
     services:
@@ -147,7 +147,7 @@ jobs:
       - name: Fetch immutable matching Guard and Dashboard candidates
         run: |
           git clone --quiet https://github.com/Noctua76/noctua-panic-webapp.git "$AEGIS_VIDEO_GUARD_SOURCE"
-          git -C "$AEGIS_VIDEO_GUARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && 'e87ca26db713c78d54ba1ea61c984942d3e31e14' || '782a784cb2f48a4c593877f38dd8568e675f8d2f' }}
+          git -C "$AEGIS_VIDEO_GUARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && 'e87ca26db713c78d54ba1ea61c984942d3e31e14' || '86d48dfcb0e9dd61f10a38f9f08b0112127a893f' }}
           npm ci --prefix "$AEGIS_VIDEO_GUARD_SOURCE" --no-audit --no-fund
           npm run build:video --prefix "$AEGIS_VIDEO_GUARD_SOURCE"
           git clone --quiet https://github.com/Noctua76/aegis-link-dashboard.git "$AEGIS_VIDEO_DASHBOARD_SOURCE"
@@ -161,13 +161,12 @@ jobs:
           tar -xzf /tmp/aegis-livekit.tar.gz -C /tmp/aegis-livekit
       - name: Actual synthetic camera, WebRTC, private recovery and playback
         run: |
-          if [ "${{ matrix.client }}" = legacy ]; then
-            timeout 180s node security-tests/shift-video-legacy.browser.cjs
-          else
-            timeout 180s node security-tests/shift-video.browser.cjs
-            AEGIS_VIDEO_MICROPHONE=true timeout 180s node security-tests/shift-video.browser.cjs
-            AEGIS_VIDEO_ADMIN_ONLY=true timeout 180s node security-tests/shift-video.browser.cjs
-          fi
+          case "${{ matrix.client }}" in
+            legacy) timeout 180s node security-tests/shift-video-legacy.browser.cjs ;;
+            current) AEGIS_VIDEO_MICROPHONE=true timeout 180s node security-tests/shift-video.browser.cjs ;;
+            camera-only) timeout 180s node security-tests/shift-video.browser.cjs ;;
+            admin-only) AEGIS_VIDEO_ADMIN_ONLY=true timeout 180s node security-tests/shift-video.browser.cjs ;;
+          esac
       - name: Preserve synthetic acceptance screenshots and diagnostics
         if: always()
         uses: actions/upload-artifact@v4
