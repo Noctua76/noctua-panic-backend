@@ -4,6 +4,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { Pool } = require('pg');
+const { createDashboardRbac } = require('../auth/dashboard-rbac');
+const { enforceTenantContextBoundary } = require('../auth/tenant-context');
+const { archivedSiteResponse } = require('../operations/site-lifecycle-policy');
 const source = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8').replace(/\r\n/g, '\n');
 function section(start, end) {
   const a = source.indexOf(start), b = source.indexOf(end, a);
@@ -13,6 +16,7 @@ function section(start, end) {
 const logSource = section("app.post(['/incident-log'", '// ACTIVE ADMINS');
 const panicSource = section("app.post('/alert'", '// Vonage delivery webhooks');
 const responseSource = section('app.get(\n  "/incidents/:id/guard-responses"', 'app.get("/incidents/resolved"');
+const readOnlySource = section('function blockReadOnlyMutation(', 'function createTemporaryAccessPassword(');
 const reportSource = section('function formatDuration(', '// QR PATROL POINTS API');
 const guard = { guard_id: 1, site_id: 1, session_id: 253, company_id: 1 };
 const answers = { incident_type: 'Test incident', location: 'Main entrance', actions_taken: 'Contacted supervisor' };
@@ -31,7 +35,10 @@ function routes(pool, ai = async () => 'summary', Clock = Date, nativeRenderer =
         assert.equal(auth, ['/alert','/incident-log','/incident-log/guard-responses'].includes(endpoint) ? requireGuardAuth : requireAuth);
         handlers[`${method} ${endpoint}`] = handler;
       }
-    }])), pool, requireGuardAuth, requireAuth, Date: Clock,
+    }])), pool, requireGuardAuth, requireAuth, Date: Clock, archivedSiteResponse,
+    ACCESS_MODE_READ_ONLY: 'read_only',
+    READ_ONLY_SAFE_METHODS: new Set(['GET', 'HEAD', 'OPTIONS']),
+    getRequestPath: req => req.path,
     ensureIncidentGuardResponsesTable: async () => {},
     processIncidentLog: async text => { aiCalls++; return ai(text); },
     reverseGeocode: async () => 'Test address',
@@ -41,10 +48,20 @@ function routes(pool, ai = async () => 'summary', Clock = Date, nativeRenderer =
     puppeteer: nativeRenderer || { launch: async () => ({ newPage: async () => ({ setJavaScriptEnabled: async value => assert.equal(value,false), setRequestInterception: async value => assert.equal(value,true), on() {}, setContent: async html => { pdfHtml = html; }, pdf: async () => Buffer.from('%PDF-test') }), close: async () => {} }) },
     fetch: async (_url, options) => { assert.equal(options.headers.Authorization, 'Bearer test-admin'); const res = await invoke('get /incidents/:id/report', { params: { id: sandbox.reportId }, auth: { effective_company_id: 1 } }); return { json: async () => res.body }; },
   };
-  vm.runInNewContext(logSource + panicSource + responseSource + reportSource, sandbox);
+  vm.runInNewContext(logSource + panicSource + responseSource + reportSource + readOnlySource, sandbox);
+  const rbac = createDashboardRbac({ pool });
   async function invoke(route, req) {
     const res = { statusCode: 200, headers: {}, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; }, setHeader(k,v) { this.headers[k] = v; }, send(body) { this.body = body; return this; } };
     req.path ||= route.split(' ')[1];
+    if (route === 'post /incidents/:id/resolve') {
+      req.method = 'POST';
+      req.path = '/incidents/' + req.params.id + '/resolve';
+      if (!req.auth) return res.status(401).json({ code: 'AUTH_SESSION_INVALID' });
+      if (await enforceTenantContextBoundary(req, res, pool, req.path) ||
+          sandbox.blockReadOnlyMutation(req, res, req.auth.access_mode, new Set())) return res;
+      await rbac.enforceRequestPermission(req, res, () => handlers[route](req, res));
+      return res;
+    }
     await handlers[route](req, res); return res;
   }
   return { invoke, dispatches, diagnostics, aiCalls: () => aiCalls, pdfHtml: () => pdfHtml, sandbox };
@@ -77,7 +94,7 @@ test('real PostgreSQL: association, atomic persistence, retries and report separ
   t.after(async () => { await pool.end(); await admin.query(`DROP SCHEMA ${schema} CASCADE`); await admin.end(); });
   await pool.query(`
     CREATE TABLE companies (id integer PRIMARY KEY, timezone text);
-    CREATE TABLE sites (id integer PRIMARY KEY, company_id integer, name text, location text);
+    CREATE TABLE sites (id integer PRIMARY KEY, company_id integer, name text, location text, status text DEFAULT 'active');
     CREATE TABLE guards (id integer PRIMARY KEY, full_name text, username text);
     CREATE TABLE guard_sessions (id integer PRIMARY KEY, guard_id integer, site_id integer, login_time timestamp, logout_time timestamp, status text DEFAULT 'online');
     CREATE TABLE incidents (id bigserial PRIMARY KEY, incident_ref text, company_id integer, guard_ref bigint, site_id integer,
@@ -86,13 +103,13 @@ test('real PostgreSQL: association, atomic persistence, retries and report separ
       incident_address text, incident_location_timestamp timestamp, created_at timestamp);
     CREATE TABLE incident_guard_responses (id serial PRIMARY KEY, incident_id integer REFERENCES incidents(id), guard_id integer,
       site_id integer, session_id integer, question_key text, question_text text, answer text, created_at timestamp);
-    CREATE TABLE incident_resolution_actions (incident_id bigint, supervisor_notified boolean, supervisor_name text, supervisor_notes text,
+    CREATE TABLE incident_resolution_actions (id bigserial PRIMARY KEY, incident_id bigint, supervisor_notified boolean, supervisor_name text, supervisor_notes text,
       guard_contacted boolean, guard_contacted_name text, guard_notes text, residence_contacted boolean,
       residence_contacted_name text, residence_notes text, admin_notes text, approved_by text, approved_at timestamp);
     CREATE TABLE alert_events (id serial PRIMARY KEY, incident_id bigint, event_type text, source text, status text, sms_sent integer,
       sms_failed integer, voice_attempted integer, voice_status text, recipient_phone text, provider text, provider_call_uuid text, event_payload jsonb, created_at timestamp);
     INSERT INTO companies VALUES (1,'Europe/Athens'),(2,'Europe/Athens');
-    INSERT INTO sites VALUES (1,1,'Test Site','Athens'),(2,2,'Other Tenant','Other Site');
+    INSERT INTO sites(id,company_id,name,location) VALUES (1,1,'Test Site','Athens'),(2,2,'Other Tenant','Other Site');
     INSERT INTO guards VALUES (1,'Test Guard','test_guard'),(2,'Other Guard','other_guard');
     INSERT INTO guard_sessions (id,guard_id,site_id,login_time,logout_time) VALUES
       (253,1,1,(NOW() AT TIME ZONE 'Europe/Athens') - INTERVAL '1 hour',NULL),
@@ -306,16 +323,94 @@ test('real PostgreSQL: association, atomic persistence, retries and report separ
       finally { await pool.query('DELETE FROM guard_sessions WHERE id IN(1001,1002)'); }
     });
   });
-  await t.test('editing investigation notes leaves structured Guard Responses intact', async () => {
+  const supervisor = { effective_company_id: 1, username: 'test.supervisor', permissions: ['incidents.manage'] };
+  const investigation = { guard_notes: 'Independent investigation note', supervisor_notes: 'Supervisor',
+    residence_notes: 'Residence', admin_notes: 'Admin', approved_by: 'UNTRUSTED-PAYLOAD-NAME' };
+  const resolveIncident = (target, auth = supervisor, body = investigation) =>
+    r.invoke('post /incidents/:id/resolve', { params: { id: target }, auth, body });
+  const actionsFor = async target => (await pool.query(
+    'SELECT * FROM incident_resolution_actions WHERE incident_id=$1 ORDER BY id', [target])).rows;
+  const outcomeFor = async target => (await pool.query(
+    'SELECT status, resolved_time FROM incidents WHERE id=$1', [target])).rows[0];
+
+  await t.test('resolution keeps structured Guard Responses intact and takes approval from the session', async () => {
     const before = (await pool.query('SELECT * FROM incident_guard_responses WHERE incident_id=$1 ORDER BY id', [id])).rows;
-    for (const guard_notes of ['Independent investigation note','Edited investigation note']) {
-      const res = await r.invoke('post /incidents/:id/resolve', { params: { id }, auth: { effective_company_id: 1 }, body: { guard_notes, supervisor_notes: 'Supervisor', residence_notes: 'Residence', admin_notes: 'Admin' } });
-      assert.equal(res.statusCode, 200);
-    }
+    const receipt = await resolveIncident(id);
+    assert.equal(receipt.statusCode, 200);
+    assert.equal(receipt.body.incident_id, id);
     assert.deepEqual((await pool.query('SELECT * FROM incident_guard_responses WHERE incident_id=$1 ORDER BY id', [id])).rows, before);
     const res = await r.invoke('get /incidents/:id/report', { params: { id }, auth: { effective_company_id: 1 } });
-    assert.equal(res.body.investigation.guard_notes, 'Edited investigation note');
+    assert.equal(res.body.investigation.guard_notes, investigation.guard_notes);
+    assert.equal((await actionsFor(id))[0].approved_by, supervisor.username);
     assert.deepEqual(Array.from(res.body.guard_responses, row => row.answer), Object.values(answers));
+  });
+
+  await t.test('only authorized operational actors in the incident tenant can resolve', async () => {
+    const target = await panic();
+    assert.equal((await r.invoke('post /incidents/:id/resolve', { params: { id: target } })).statusCode, 401);
+    for (const [auth, code] of [
+      [{ ...supervisor, permissions: ['incidents.view'] }, 'PERMISSION_DENIED'],
+      [{ ...supervisor, access_mode: 'read_only' }, 'READ_ONLY_ACCESS'],
+      [{ ...supervisor, tenant_context_active: true, tenant_context_can_mutate: false }, 'TENANT_CONTEXT_READ_ONLY'],
+    ]) {
+      const response = await resolveIncident(target, auth);
+      assert.equal(response.statusCode, 403);
+      assert.equal(response.body.code, code);
+    }
+    assert.equal((await resolveIncident(target, { ...supervisor, effective_company_id: 2 })).statusCode, 404);
+    const archived = (await pool.query(
+      "INSERT INTO incidents (company_id, site_id, status) VALUES (2,2,'in_progress') RETURNING id")).rows[0].id;
+    await pool.query("UPDATE sites SET status='archived' WHERE id=2");
+    try {
+      assert.equal((await resolveIncident(archived, { ...supervisor, effective_company_id: 2 })).body.code, 'SITE_ARCHIVED');
+      assert.equal((await actionsFor(archived)).length, 0);
+    } finally { await pool.query("UPDATE sites SET status='active' WHERE id=2"); }
+    assert.equal((await actionsFor(target)).length, 0);
+    assert.equal((await outcomeFor(target)).status, 'active');
+  });
+
+  await t.test('concurrent resolution preserves the winning action and exact retries reuse its receipt', async () => {
+    const target = await panic();
+    const contenders = [
+      { auth: supervisor, body: investigation },
+      { auth: { ...supervisor, username: 'second.supervisor' }, body: { ...investigation, admin_notes: 'Another supervisor' } },
+    ];
+    const responses = await Promise.all(contenders.map(({auth, body}) => resolveIncident(target, auth, body)));
+    assert.deepEqual(responses.map(res => res.statusCode).sort(), [200, 409]);
+    assert.equal(responses.find(res => res.statusCode === 409).body.code, 'INCIDENT_ALREADY_RESOLVED');
+    const winner = contenders[responses.findIndex(res => res.statusCode === 200)];
+    const outcome = await outcomeFor(target);
+    const actions = await actionsFor(target);
+    assert.equal(outcome.status, 'resolved');
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].approved_by, winner.auth.username);
+    assert.equal(actions[0].admin_notes, winner.body.admin_notes);
+    const retries = await Promise.all([
+      resolveIncident(target, winner.auth, winner.body),
+      resolveIncident(target, winner.auth, winner.body),
+    ]);
+    assert.ok(retries.every(res => res.statusCode === 200 && res.body.already_applied));
+    assert.equal((await resolveIncident(target, winner.auth, { ...winner.body, admin_notes: 'Changed draft' })).statusCode, 409);
+    assert.deepEqual(await actionsFor(target), actions);
+    assert.deepEqual(await outcomeFor(target), outcome);
+  });
+
+  await t.test('failed state transition rolls back the new history row and can be retried', async () => {
+    const target = await panic();
+    await pool.query(`
+      CREATE FUNCTION reject_resolution() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'synthetic transition failure'; END $$;
+      CREATE TRIGGER reject_resolution BEFORE UPDATE OF status ON incidents
+        FOR EACH ROW WHEN (NEW.status = 'resolved') EXECUTE FUNCTION reject_resolution();
+    `);
+    try {
+      assert.equal((await resolveIncident(target)).statusCode, 500);
+      assert.equal((await outcomeFor(target)).status, 'active');
+      assert.equal((await actionsFor(target)).length, 0);
+    } finally { await pool.query('DROP TRIGGER reject_resolution ON incidents; DROP FUNCTION reject_resolution()'); }
+    assert.equal((await resolveIncident(target)).statusCode, 200);
+    assert.equal((await outcomeFor(target)).status, 'resolved');
+    assert.equal((await actionsFor(target)).length, 1);
   });
 });
 
