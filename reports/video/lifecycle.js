@@ -45,11 +45,11 @@ async function firstView(auth,leaseId,body){
 }
 async function metadataAll(auth,reportId){
  const company=admin(auth,'playback'),id=integer(reportId,1,Number.MAX_SAFE_INTEGER);
- return(await this.pool.query('SELECT * FROM shift_report_video_captures WHERE report_id=$1 AND company_id=$2 ORDER BY started_at,id',[id,company])).rows.map(c=>this.present(c));
+ return(await this.pool.query("SELECT * FROM shift_report_video_captures WHERE report_id=$1 AND company_id=$2 ORDER BY COALESCE(recording_started_at,stopped_at,started_at),id",[id,company])).rows.map(c=>this.present(c));
 }
 async function playback(auth,reportId,captureId,download=false){
  const company=admin(auth,'playback'),id=integer(reportId,1,Number.MAX_SAFE_INTEGER);
- const c=(await this.pool.query(`SELECT * FROM shift_report_video_captures WHERE report_id=$1 AND company_id=$2 ${captureId?'AND id=$3':''} ORDER BY started_at,id LIMIT 1`,[id,company,...(captureId?[uuid(captureId)]:[])])).rows[0];
+ const c=(await this.pool.query(`SELECT * FROM shift_report_video_captures WHERE report_id=$1 AND company_id=$2 ${captureId?'AND id=$3':''} ORDER BY COALESCE(recording_started_at,stopped_at,started_at),id LIMIT 1`,[id,company,...(captureId?[uuid(captureId)]:[])])).rows[0];
  if(!c)fail('VIDEO_NOT_FOUND',404);
  const valid=()=>{if(new Date(c.expires_at)<=new Date()||c.storage_state==='EXPIRED'||c.physically_deleted_at)fail('VIDEO_EXPIRED',410);if(c.storage_state!=='READY')fail('VIDEO_PENDING',409);};
  valid();const data=await this.storageFactory().download(c.storage_path,c.max_bytes);valid();

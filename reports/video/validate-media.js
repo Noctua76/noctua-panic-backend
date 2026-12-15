@@ -9,7 +9,8 @@ async function validateVideo(buffer,capture,{probe=process.env.FFPROBE_PATH||'ff
  if(audio.length>1||streams.length!==v.length+audio.length||
    (audio.length&&(!(conversation||(capture.audio_allowed&&capture.audio_requested))||
     !['aac','opus','vorbis'].includes(audio[0].codec_name))))fail('VIDEO_AUDIO_NOT_ALLOWED',422);
- if(conversation&&!audio.length)fail('VIDEO_CONVERSATION_AUDIO_MISSING',422);
+ const failedBeforeReady=!capture.voice_recording_ever_ready&&capture.audio_interruptions?.some(gap=>gap.reason==='MIXER'&&gap.start_ms===0);
+ if(conversation&&!audio.length&&!failedBeforeReady)fail('VIDEO_CONVERSATION_AUDIO_MISSING',422);
  if(v.length!==1||!['h264','vp8','vp9'].includes(v[0].codec_name)||!v[0].width||!v[0].height||v[0].width*v[0].height>1920*1080)fail('VIDEO_VIDEO_ONLY_REQUIRED',422);
  const packets=(data.packets||[]).filter(p=>Number.isFinite(Number(p.pts_time)));const starts=packets.map(p=>Number(p.pts_time)),ends=packets.map(p=>Number(p.pts_time)+Number(p.duration_time||0));const duration=packets.length?Math.max(...ends)-Math.min(...starts):Number(data.format?.duration||v[0].duration);if(!Number.isFinite(duration)||duration<=0||duration>Number(capture.max_duration_seconds)+1)fail('VIDEO_DURATION_LIMIT',422);return{durationSeconds:duration,width:v[0].width,height:v[0].height,hasAudio:audio.length===1};
  }finally{await fs.rm(dir,{recursive:true,force:true});}

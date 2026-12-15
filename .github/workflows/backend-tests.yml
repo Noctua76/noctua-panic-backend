@@ -112,7 +112,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        client: [current, legacy, camera-only, admin-only]
+        client: [current, legacy, camera-only, admin-only, resilience]
     runs-on: ubuntu-latest
     timeout-minutes: 8
     services:
@@ -147,11 +147,11 @@ jobs:
       - name: Fetch immutable matching Guard and Dashboard candidates
         run: |
           git clone --quiet https://github.com/Noctua76/noctua-panic-webapp.git "$AEGIS_VIDEO_GUARD_SOURCE"
-          git -C "$AEGIS_VIDEO_GUARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && 'e87ca26db713c78d54ba1ea61c984942d3e31e14' || '86d48dfcb0e9dd61f10a38f9f08b0112127a893f' }}
+          git -C "$AEGIS_VIDEO_GUARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && 'e87ca26db713c78d54ba1ea61c984942d3e31e14' || '50f156936c95322b1a02bdd0ba84a834e6ceb1b7' }}
           npm ci --prefix "$AEGIS_VIDEO_GUARD_SOURCE" --no-audit --no-fund
           npm run build:video --prefix "$AEGIS_VIDEO_GUARD_SOURCE"
           git clone --quiet https://github.com/Noctua76/aegis-link-dashboard.git "$AEGIS_VIDEO_DASHBOARD_SOURCE"
-          git -C "$AEGIS_VIDEO_DASHBOARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && '3e2685998093d52bc8d0ea63e7c4894d56800af9' || 'e49bfe88d7621db661f0fa66c404fd7e048acda0' }}
+          git -C "$AEGIS_VIDEO_DASHBOARD_SOURCE" checkout --quiet ${{ matrix.client == 'legacy' && '3e2685998093d52bc8d0ea63e7c4894d56800af9' || 'beaabef5bd737afaecd63ed7569c2ab67912eb3c' }}
           npm ci --prefix "$AEGIS_VIDEO_DASHBOARD_SOURCE" --no-audit --no-fund
       - name: Verify pinned official local SFU test binary
         run: |
@@ -165,6 +165,7 @@ jobs:
             legacy) timeout 180s node security-tests/shift-video-legacy.browser.cjs ;;
             current) AEGIS_VIDEO_MICROPHONE=true timeout 180s node security-tests/shift-video.browser.cjs ;;
             camera-only) timeout 180s node security-tests/shift-video.browser.cjs ;;
+            resilience) AEGIS_VIDEO_MICROPHONE=true AEGIS_VIDEO_RESILIENCE=true timeout 240s node security-tests/shift-video.browser.cjs ;;
             admin-only) AEGIS_VIDEO_ADMIN_ONLY=true timeout 180s node security-tests/shift-video.browser.cjs ;;
           esac
       - name: Preserve synthetic acceptance screenshots and diagnostics

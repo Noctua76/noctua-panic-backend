@@ -100,8 +100,8 @@ test('video: full production schema, tenant binding, retry-safe report/upload, a
   const old=await s.create(guard,{client_capture_id:crypto.randomUUID(),mode:'LIVE',capabilities:{bidirectional_voice:true}});
   assert.equal(old.voice_allowed,false);
   await s.state(guard,old.id,{sequence:1,recording_state:'STOPPED',connection_state:'DISCONNECTED'});
-  const c=await s.create(guard,{client_capture_id:crypto.randomUUID(),mode:'LIVE',capabilities:{records_conversation:true}});
-  assert.equal(c.voice_allowed,true);await s.state(guard,c.id,{sequence:1,recording_state:'RECORDING',connection_state:'CONNECTED'});const b={...auth,user_id:3,session_id:3},la=await s.watch(auth,c.id),lb=await s.watch(b,c.id),publishing=new Set();let failRevoke=false;
+  const c=await s.create(guard,{client_capture_id:crypto.randomUUID(),mode:'LIVE',capabilities:{resilient_conversation:true}});
+  assert.equal(c.voice_allowed,true);await s.state(guard,c.id,{sequence:1,recording_state:'RECORDING',connection_state:'CONNECTED',voice_recording_ready:true});const b={...auth,user_id:3,session_id:3},la=await s.watch(auth,c.id),lb=await s.watch(b,c.id),publishing=new Set();let failRevoke=false;
   assert.equal(la.conversation_recording,true);assert.equal(c.audio_requested,false);
   live.setTalk=async(_c,identity,enabled)=>{if(enabled){assert.equal(publishing.size,0,'only one real provider grant');publishing.add(identity);}else{if(failRevoke)throw Error('Synthetic provider outage');publishing.delete(identity);}};
   for(const denied of [{...auth,permissions:['shift_reports.view','shift_reports.live_view']},{...auth,access_mode:'read_only'},{...auth,effective_company_id:2}])await assert.rejects(s.talk(denied,la.lease_id),e=>[401,403].includes(e.statusCode));
@@ -111,7 +111,20 @@ test('video: full production schema, tenant binding, retry-safe report/upload, a
   failRevoke=true;await assert.rejects(s.releaseTalk(owner,lease.lease_id));await assert.rejects(s.talk(other,otherLease.lease_id),e=>e.code==='VIDEO_TALK_BUSY');assert.equal(publishing.size,1,'failed revocation cannot free the floor');
   failRevoke=false;await new ShiftReportVideoService(deps).cleanupTalk();assert.equal(publishing.size,0);await s.talk(other,otherLease.lease_id);assert.equal(publishing.size,1);
   await s.closeLease(other,otherLease.lease_id);assert.equal(publishing.size,0);assert.equal((await q('SELECT recording_state FROM shift_report_video_captures WHERE id=$1',[c.id]))[0].recording_state,'RECORDING');assert.equal((await q("SELECT count(*)::int n FROM shift_report_video_audit WHERE capture_id=$1 AND event_type='TALK_GRANTED'",[c.id]))[0].n,2);
-  await s.talk(owner,lease.lease_id);await q("UPDATE shift_report_video_captures SET voice_until=now()-interval '1 second' WHERE id=$1",[c.id]);await new ShiftReportVideoService(deps).cleanupTalk();assert.equal(publishing.size,0);await s.state(guard,c.id,{sequence:2,recording_state:'STOPPED',connection_state:'DISCONNECTED'});
+  await s.talk(owner,lease.lease_id);await q("UPDATE shift_report_video_captures SET voice_until=now()-interval '1 second' WHERE id=$1",[c.id]);await new ShiftReportVideoService(deps).cleanupTalk();assert.equal(publishing.size,0);
+  await s.talk(owner,lease.lease_id);
+  const gap={reason:'NETWORK',start_ms:1000,end_ms:null};
+  const offline=await s.state(guard,c.id,{sequence:2,recording_state:'RECORDING',connection_state:'DISCONNECTED',audio_interruptions:[gap]});
+  assert.equal(offline.voice_recording_ready,false);assert.equal(publishing.size,0);
+  assert.equal((await s.renew(owner,lease.lease_id)).talk_owned,false);
+  await assert.rejects(s.talk(owner,lease.lease_id),e=>e.code==='VIDEO_VOICE_DISABLED');
+  const reconnected=await s.state(guard,c.id,{sequence:3,recording_state:'RECORDING',connection_state:'CONNECTED',voice_recording_ready:true,audio_interruptions:[{...gap,end_ms:2000}]});
+  assert.equal(reconnected.voice_recording_ready,true);assert.equal(publishing.size,0);
+  await s.talk(owner,lease.lease_id);assert.equal(publishing.size,1);
+  const failed=await s.state(guard,c.id,{sequence:4,recording_state:'RECORDING',connection_state:'CONNECTED',voice_recording_ready:true,audio_interruptions:[{...gap,end_ms:2000},{reason:'MIXER',start_ms:3000,end_ms:null}]});
+  assert.equal(failed.connection_state,'CONNECTED');assert.equal(failed.voice_recording_ready,false);assert.equal(publishing.size,0);
+  await assert.rejects(s.talk(owner,lease.lease_id),e=>e.code==='VIDEO_VOICE_DISABLED');
+  await s.state(guard,c.id,{sequence:5,recording_state:'STOPPED',connection_state:'DISCONNECTED'});
  });
 
  await t.test('late exact binding beyond five minutes, multiple captures per report, retry and one ACK preserve all metadata',async()=>{
