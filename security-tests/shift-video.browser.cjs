@@ -159,7 +159,8 @@ async function main(){
    assert.ok(restored.rows[0].audio_interruptions.some(gap=>gap.reason==='NETWORK'&&gap.end_ms>gap.start_ms));
    checks.push('Network interruption during simultaneous speech: local recorder keeps writing, administrator microphone ends, talk returns with explicit activation and a persisted gap');
   }
-  await dp2.click('.nyra-message-live .nyra-view');await dp2.waitForFunction(()=>document.querySelector('.shift-live-dialog video')?.videoWidth>0);
+  const secondViewerAction = await dp2.waitForSelector('.nyra-message-live .nyra-view');
+  await secondViewerAction.click();await dp2.waitForFunction(()=>document.querySelector('.shift-live-dialog video')?.videoWidth>0);
   await dp2.click('.shift-live-dialog button[aria-pressed]');await dp2.waitForFunction(()=>document.querySelector('.shift-live-dialog')?.textContent.includes('Άλλος διαχειριστής'));
   assert.equal((await pool.query('SELECT voice_user_id FROM shift_report_video_captures WHERE id=$1',[capture])).rows[0].voice_user_id,1);
   await dp.click('.shift-live-dialog button[aria-pressed="true"]');await gp.waitForFunction(()=>!shiftVideoController.remoteVoiceTrack);
