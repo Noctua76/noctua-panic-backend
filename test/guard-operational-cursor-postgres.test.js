@@ -16,6 +16,7 @@ async function isolated(clock,fn){
  await pool.query('DROP SCHEMA public CASCADE');await pool.query(fixture);await pool.query('SET search_path=public,pg_catalog;SET check_function_bodies=on');await pool.query('CREATE TABLE _cursor_clock(at timestamptz NOT NULL)');await pool.query('INSERT INTO _cursor_clock VALUES($1)',[clock]);
  await pool.query(`CREATE FUNCTION public.now() RETURNS timestamptz LANGUAGE sql STABLE AS 'SELECT at FROM public._cursor_clock';CREATE FUNCTION public.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS 'SELECT at FROM public._cursor_clock'`);
  await pool.query(migration);
+ await pool.query(fs.readFileSync(path.join(root,'database/2026-12-16-guards-operations-review.sql'),'utf8'));
  await pool.query(`INSERT INTO companies(id,name,site_prefix,timezone) VALUES(1,'Synthetic Company','SYN','Europe/Athens'),(2,'Other Synthetic Company','TWO','America/New_York');
  INSERT INTO sites(id,company_id,name,site_number,site_code) VALUES(1,1,'Synthetic Post',1,'SYN-001'),(2,2,'Other Post',1,'TWO-001');
  INSERT INTO guards(id,full_name,username,site_id) VALUES(1,'Synthetic Guard','cursor-guard',1),(2,'Other Guard','cursor-other',2);

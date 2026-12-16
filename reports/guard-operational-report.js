@@ -24,15 +24,18 @@ function reportHtml({rows,actions,company,generatedAt,runtime,filters,technical}
  return pdfShell('Aegis Link · Guard Operational Report',`<style>.operational-record{margin:18px 0;padding:14px;border:1px solid #ccd5df;border-radius:6px;break-inside:avoid}dd{margin:0;overflow-wrap:anywhere}p,li{overflow-wrap:anywhere}h2{font-size:15px}h3{font-size:12px}article{break-inside:avoid}</style>${meta}${entries||'<p>No authorized records match the applied filters.</p>'}${appendix}`).replace('<head>','<head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:">');
 }
 function secureRenderer(puppeteer){return {async launch(options){const browser=await puppeteer.launch({...options,timeout:15000});return {close:()=>browser.close(),async newPage(){const page=await browser.newPage();await page.setJavaScriptEnabled(false);await page.setRequestInterception(true);page.on('request',req=>/^(data:|about:)/.test(req.url())?req.continue():req.abort());return {setContent:(html,options)=>page.setContent(html,{...options,timeout:15000}),pdf:options=>page.pdf({...options,timeout:15000})};}};}};}
+let running=0;
+async function withOperationalExport(auth, fn) {
+ if(!exportAllowed(auth))throw fail(403,'EXPORT_NOT_ALLOWED');
+ if(running>=2)throw fail(429,'EXPORT_BUSY');
+ running++;
+ try{return await fn();}finally{running--;}
+}
 function registerGuardOperationalReports({app,pool,route,buildHistoryQuery,puppeteer,send=sendPdf}){
- let running=0;
- const exportReport=async(req,res,companyId)=>{
-  if(!exportAllowed(req.auth))throw fail(403,'EXPORT_NOT_ALLOWED');
+ const exportReport=(req,res,companyId)=>withOperationalExport(req.auth,async()=>{
   if(req.query.technical!==undefined&&!['true','false'].includes(req.query.technical))throw fail(400,'INVALID_TECHNICAL_OPTION');
-  if(running>=2)throw fail(429,'EXPORT_BUSY');running++;
-  try{
    const single=req.params.id;
-   const filters=Object.fromEntries(['guard','guard_id','site','site_id','from','to','severity','state'].filter(k=>req.query[k]).map(k=>[k,req.query[k]]));
+   const filters=Object.fromEntries(['guard','guard_id','site','site_id','session_id','incident_id','history_id','from','to','severity','state'].filter(k=>req.query[k]).map(k=>[k,req.query[k]]));
    if(single)filters.history_id=single;
    const data=await readOnly(pool,async c=>{
     const built=buildHistoryQuery(req.query,companyId,{limit:MAX_RECORDS,ignoreCursor:true,withActions:false,historyId:single});
@@ -55,9 +58,8 @@ function registerGuardOperationalReports({app,pool,route,buildHistoryQuery,puppe
    },true);
    const html=reportHtml(data);if(Buffer.byteLength(html,'utf8')>MAX_HTML_BYTES)throw fail(413,'EXPORT_DOCUMENT_LIMIT_NARROW_FILTERS');
    return await send(res,secureRenderer(puppeteer||require('puppeteer')),html,`Aegis-Link-Guard-Operational-${single||'History'}.pdf`,req.query.disposition==='inline'?'inline':'attachment');
-  }finally{running--;}
- };
+ });
  app.get('/guards/operational/history/report/pdf',...route(exportReport));
  app.get('/guards/operational/history/:id/report/pdf',...route(exportReport));
 }
-module.exports={registerGuardOperationalReports,exportAllowed,reportHtml,secureRenderer,MAX_RECORDS,MAX_ACTIONS,MAX_HTML_BYTES};
+module.exports={registerGuardOperationalReports,exportAllowed,reportHtml,secureRenderer,withOperationalExport,escape,MAX_RECORDS,MAX_ACTIONS,MAX_HTML_BYTES};

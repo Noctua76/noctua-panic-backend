@@ -19,8 +19,11 @@ function buildHistoryQuery(q,companyId,options={}){
   const params=[companyId],where=['h.company_id=$1',"(h.ended_at IS NOT NULL OR guard_ops_owner_valid(h.company_id,h.guard_id,h.site_id,h.session_id,h.source_type,h.incident_id))"];
   const add=(sql,v)=>{params.push(v);where.push(sql.replace('?',`$${params.length}`));};
   if(options.historyId)add('h.id=?',integer(options.historyId,Number.MAX_SAFE_INTEGER));
+  if(q.history_id)add('h.id=?',integer(q.history_id,Number.MAX_SAFE_INTEGER));
   if(q.guard_id)add('h.guard_id=?',integer(q.guard_id));
   if(q.site_id)add('h.site_id=?',integer(q.site_id));
+  if(q.session_id)add('h.session_id=?',integer(q.session_id));
+  if(q.incident_id)add('h.incident_id=?',integer(q.incident_id,Number.MAX_SAFE_INTEGER));
   if(q.guard)add("h.guard_name ILIKE '%'||?||'%'",q.guard);
   if(q.site)add("h.site_name ILIKE '%'||?||'%'",q.site);
   if(q.severity)add('h.severity=?',q.severity);
@@ -46,6 +49,7 @@ function registerGuardOperationalRoutes({app,pool,requireAuth,service,reporting=
    res.set('Cache-Control','no-store');await fn(req,res,companyId);
   }catch(e){res.status(e.status||503).json({status:'error',code:e.code&&e.status?e.code:'GUARD_OPERATIONAL_UNAVAILABLE'});}
  }];
+ require('./guard-workspace-routes').registerGuardWorkspaceRoutes({app,pool,route,integer,date,...reporting});
  require('../reports/guard-operational-report').registerGuardOperationalReports({app,pool,route,buildHistoryQuery,...reporting});
  app.get('/guards/operational/current',...route(async(_req,res,c)=>res.json({status:'ok',operational:await service.current(c)})));
  app.get('/guards/operational/history',...route(async(req,res,companyId)=>{
