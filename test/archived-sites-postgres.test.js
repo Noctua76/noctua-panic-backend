@@ -15,6 +15,7 @@ test('archived sites: production-schema lifecycle, live readers, write races and
  await pool.query(fs.readFileSync(path.join(root,'test/fixtures/guard-operational-production-schema.sql'),'utf8'));
  await pool.query('SET search_path=public,pg_catalog');
  await pool.query(fs.readFileSync(path.join(root,'database/2026-12-05-guard-operational-intelligence.sql'),'utf8'));
+  await pool.query(fs.readFileSync(path.join(root,'database/2026-12-16-guards-operations-review.sql'),'utf8'));
  await q(`INSERT INTO companies(id,name,site_prefix) VALUES(1,'Synthetic Alpha','AAA'),(2,'Synthetic Foreign','BBB');
  INSERT INTO sites(id,company_id,name,location,status,site_number,site_code) VALUES(1,1,'Active Synthetic','Synthetic city','active',1,'AAA-001'),(2,1,'Inactive Synthetic','Synthetic city','inactive',2,'AAA-002'),(3,1,'Archived Synthetic','Synthetic city','active',3,'AAA-003'),(4,2,'Foreign Synthetic','Other city','active',1,'BBB-001');
  INSERT INTO guards(id,full_name,username,site_id,password_hash) SELECT id,'Synthetic guard '||id,'synthetic.guard.'||id,id,'$2SYNTHETIC' FROM sites;

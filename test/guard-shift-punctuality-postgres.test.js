@@ -12,6 +12,7 @@ test('production-schema shift snapshot, punctuality, historical integrity and is
  try{
  await pool.query('DROP SCHEMA public CASCADE');await pool.query(fs.readFileSync(path.join(__dirname,'fixtures/guard-operational-production-schema.sql'),'utf8'));
  await pool.query('SET search_path=public,pg_catalog;SET check_function_bodies=on');await pool.query(fs.readFileSync(path.join(__dirname,'../database/2026-12-05-guard-operational-intelligence.sql'),'utf8'));
+  await pool.query('SET search_path=public,pg_catalog;SET check_function_bodies=on');await pool.query(fs.readFileSync(path.join(__dirname,'../database/2026-12-16-guards-operations-review.sql'),'utf8'));
  await pool.query(`INSERT INTO companies(id,name,site_prefix,timezone) VALUES(1,'Synthetic','SYN','Europe/Athens'),(2,'Other','OTH','Europe/Athens');
  INSERT INTO sites(id,company_id,name,site_number,site_code) VALUES(1,1,'North',1,'SYN-001'),(2,2,'Other',1,'OTH-001');
  INSERT INTO guards(id,site_id,full_name,username) VALUES(1,1,'Synthetic','punctual'),(2,2,'Other','other');`);
