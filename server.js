@@ -5079,11 +5079,38 @@ LEFT JOIN guards g
 );
 
 app.get("/dashboard/metrics", requireAuth, async (req, res) => {
-  try {
-    const tenantBypass = false;
+  const tenantBypass = false;
+  const companyId = req.auth.effective_company_id;
+  const metricStatus = {};
 
-    const guardsResult = await pool.query(
-      `
+  async function readMetric(key, sql, column) {
+    try {
+      const { rows } = await pool.query(sql, [tenantBypass, companyId]);
+      if (key === "responseTime" && rows.length === 0) {
+        metricStatus[key] = "no_data";
+        return null;
+      }
+
+      const value = rows[0]?.[column];
+      if (!Number.isSafeInteger(value) || value < 0) {
+        metricStatus[key] = "unavailable";
+        return null;
+      }
+
+      metricStatus[key] = "available";
+      return value;
+    } catch (error) {
+      metricStatus[key] = "unavailable";
+      console.error("Dashboard metrics read failed:", {
+        metric: key,
+        code: /^[0-9A-Z]{5}$/.test(error?.code || "") || ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND"].includes(error?.code)
+          ? error.code : "INTERNAL",
+      });
+      return null;
+    }
+  }
+
+  const guardsOnDuty = await readMetric("guardsOnDuty", `
       SELECT COUNT(*)::int AS count
 FROM guard_sessions gs
 INNER JOIN guards g ON g.id = gs.guard_id
@@ -5101,15 +5128,9 @@ WHERE gs.logout_time IS NULL
           AND s.company_id = $2
     AND s.status = 'active'
         )
-      `,
-      [
-        tenantBypass,
-        req.auth.effective_company_id,
-      ]
-    );
+        `, "count");
 
-    const incidentsResult = await pool.query(
-      `
+  const activeIncidents = await readMetric("activeIncidents", `
       SELECT COUNT(*)::int AS count
       FROM incidents i
       INNER JOIN sites s
@@ -5120,17 +5141,9 @@ WHERE gs.logout_time IS NULL
           AND s.company_id = $2
     AND s.status <> 'archived'
         )
-      `,
-      [
-        tenantBypass,
-        req.auth.effective_company_id,
-      ]
-    ).catch(() => ({
-      rows: [{ count: 0 }],
-    }));
+        `, "count");
 
-    const alertsTodayResult = await pool.query(
-      `
+  const alertsToday = await readMetric("alertsToday", `
       SELECT COUNT(*)::int AS count
       FROM incidents i
       INNER JOIN sites s
@@ -5141,17 +5154,9 @@ WHERE gs.logout_time IS NULL
           AND s.company_id = $2
     AND s.status <> 'archived'
         )
-      `,
-      [
-        tenantBypass,
-        req.auth.effective_company_id,
-      ]
-    ).catch(() => ({
-      rows: [{ count: 0 }],
-    }));
+        `, "count");
 
-    const responseTimeResult = await pool.query(
-      `
+  const durationSeconds = await readMetric("responseTime", `
       SELECT
         i.trigger_time,
         i.resolved_time,
@@ -5173,58 +5178,23 @@ WHERE gs.logout_time IS NULL
         )
       ORDER BY i.resolved_time DESC
       LIMIT 1
-      `,
-      [
-        tenantBypass,
-        req.auth.effective_company_id,
-      ]
-    ).catch(() => ({
-      rows: [{ duration_seconds: null }],
-    }));
+        `, "duration_seconds");
 
-    let responseTime = "0s";
-
-    const durationSeconds =
-      responseTimeResult.rows[0]?.duration_seconds;
-
-    if (
-      durationSeconds !== null &&
-      durationSeconds !== undefined
-    ) {
-      const hours = Math.floor(durationSeconds / 3600);
-      const minutes = Math.floor(
-        (durationSeconds % 3600) / 60
-      );
-      const seconds = durationSeconds % 60;
-
-      responseTime =
-        hours > 0
-          ? `${hours}h ${minutes}m ${seconds}s`
-          : minutes > 0
-          ? `${minutes}m ${seconds}s`
-          : `${seconds}s`;
-    }
-
-    return res.json({
-      activeIncidents:
-        incidentsResult.rows[0]?.count || 0,
-
-      alertsToday:
-        alertsTodayResult.rows[0]?.count || 0,
-
-      responseTime,
-
-      guardsOnDuty:
-        guardsResult.rows[0]?.count || 0,
-    });
-  } catch (err) {
-    console.error("Dashboard metrics error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
-
-    return res.status(500).json({
-      status: "error",
-      message: "Failed to load metrics",
-    });
+  let responseTime = null;
+  if (durationSeconds !== null) {
+    const hours = Math.floor(durationSeconds / 3600);
+    const minutes = Math.floor((durationSeconds % 3600) / 60);
+    const seconds = durationSeconds % 60;
+    responseTime = hours > 0
+      ? `${hours}h ${minutes}m ${seconds}s`
+      : minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`;
   }
+
+  const metrics = { activeIncidents, alertsToday, responseTime, guardsOnDuty, metricStatus, companyId };
+  if (Object.values(metricStatus).every(status => status === "unavailable")) {
+    return res.status(500).json({ ...metrics, status: "error", message: "Failed to load metrics" });
+  }
+  return res.json(metrics);
 });
 
 // ----------------------------------------------------------

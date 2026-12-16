@@ -53,6 +53,34 @@ test('archived sites: production-schema lifecycle, live readers, write races and
   assert.deepEqual(await readOpenIncidentCounts(pool,1),{active:2,in_progress:1});
   assert.deepEqual(await readOpenIncidentCounts(pool,2),{active:1,in_progress:0});
  });
+ await t.test('dashboard metrics keep the existing date, status, tenant and latest-resolution rules',async()=>{
+  const client=await pool.connect();
+  try{
+  await client.query('BEGIN');
+  await client.query(`INSERT INTO incidents(id,company_id,site_id,guard_ref,incident_ref,created_at,trigger_time,resolved_time,status) VALUES
+    (71,1,1,1,'SYN-OLDER',CURRENT_DATE-1, NOW()-INTERVAL '3 hours', NOW()-INTERVAL '2 hours','resolved'),
+    (72,1,2,2,'SYN-LATEST',CURRENT_DATE-1,NOW()-INTERVAL '1 hour 2 minutes 8 seconds',NOW()-INTERVAL '1 second','resolved'),
+    (73,2,4,4,'SYN-FOREIGN-LATEST',CURRENT_DATE-1,NOW(),NOW(),'resolved'),
+    (74,1,1,1,'SYN-NO-TRIGGER',CURRENT_DATE-1,NULL,NOW(),'resolved')`);
+  await client.query("UPDATE incidents SET resolved_time=NOW() WHERE id=11");
+  const read=handler('/dashboard/metrics',client),alpha=response(),foreign=response(),empty=response();
+  await read({auth:{effective_company_id:1}},alpha);
+  await read({auth:{effective_company_id:2}},foreign);
+  await read({auth:{effective_company_id:999}},empty);
+  assert.equal(alpha.body.activeIncidents,3);
+  assert.equal(alpha.body.alertsToday,3);
+  assert.equal(alpha.body.guardsOnDuty,1);
+  assert.equal(alpha.body.responseTime,'1h 2m 7s');
+  assert.equal(alpha.body.metricStatus.responseTime,'available');
+  assert.equal(foreign.body.activeIncidents,1);
+  assert.equal(foreign.body.responseTime,'0s');
+  assert.equal(foreign.body.metricStatus.responseTime,'available');
+  assert.equal(empty.body.activeIncidents,0);
+  assert.equal(empty.body.metricStatus.activeIncidents,'available');
+  assert.equal(empty.body.metricStatus.responseTime,'no_data');
+  assert.equal(empty.body.responseTime,null);
+  }finally{await client.query('ROLLBACK');client.release();}
+ });
  await t.test('patrol lists/queues exclude archived; historical site navigation remains tenant scoped',async()=>{
   const res=response();await handler('/patrols/sites',pool)({auth:{effective_company_id:1}},res);assert.equal(res.statusCode,200,JSON.stringify(res.body));
   assert.deepEqual(res.body.sites.map(s=>s.site_id),[1,2]);assert.deepEqual(res.body.archived_history_sites.map(s=>s.site_id),[3]);
