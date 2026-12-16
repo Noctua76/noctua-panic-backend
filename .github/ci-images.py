@@ -108,11 +108,12 @@ def publish_images(entries, staging, authfile):
         tag = "verified-amd64-" + image["manifestDigest"].split(":")[1]
         copy_image(f"oci:{staging / name}:verified", f"{remote}:{tag}", authfile)
         by_digest = f"{remote}@{image['manifestDigest']}"
-        remote_manifest = inspect_raw(by_digest, authfile)
+        anonymous_auth = staging / "anonymous-auth.json"
+        remote_manifest = inspect_raw(by_digest, anonymous_auth)
         verify_platform_manifest(remote_manifest, image)
-        require(inspect_raw(f"{remote}:{tag}", authfile) == remote_manifest, f"Registry tag mismatch: {name}")
+        require(inspect_raw(f"{remote}:{tag}", anonymous_auth) == remote_manifest, f"Registry tag mismatch: {name}")
         readback = staging / f"ghcr-{name}"
-        copy_image(by_digest, f"oci:{readback}:verified", authfile)
+        copy_image(by_digest, f"oci:{readback}:verified", anonymous_auth)
         layers, size = verify_layout(readback, image)
         print(f"GHCR_IMAGE_VERIFIED {image['destination']}@{image['manifestDigest']} {image['configDigest']} layers={layers} bytes={size}", flush=True)
 
