@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 10
     services:
       postgres:
-        image: postgres:18
+        image: ghcr.io/noctua76/aegis-link-ci-postgres@sha256:7b85bf2b98fb1381966cd4ac59b82ac3a23280a76550c77be7e446a20a816394
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -83,7 +83,9 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Build runtime image without build secrets
-        run: docker build --tag aegis-questionnaire-review .
+        run: |
+          set -euo pipefail
+          python3 .github/ci-images.py ci-dockerfile | docker build --tag aegis-questionnaire-review --file - .
       - name: Verify image builds with both history transports offline
         run: |
           docker build --network=none --no-cache --target history-offline-baseline --tag aegis-history-offline-baseline --file security-tests/notification-history-offline.Dockerfile .
@@ -117,7 +119,7 @@ jobs:
     timeout-minutes: 8
     services:
       postgres:
-        image: postgres:18
+        image: ghcr.io/noctua76/aegis-link-ci-postgres@sha256:7b85bf2b98fb1381966cd4ac59b82ac3a23280a76550c77be7e446a20a816394
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres

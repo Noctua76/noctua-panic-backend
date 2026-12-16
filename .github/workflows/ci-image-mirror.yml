@@ -1,0 +1,42 @@
+name: Publish Verified CI Images
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: aegis-verified-ci-image-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'Noctua76/noctua-panic-backend' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout the reviewed image lock
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Verify the official images before publishing
+        run: |
+          set -euo pipefail
+          skopeo --version
+          python3 .github/ci-images.py stage "$RUNNER_TEMP/aegis-ci-oci"
+
+      - name: Publish to GHCR and verify anonymous readback
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          authfile="$RUNNER_TEMP/aegis-ci-ghcr-auth.json"
+          trap 'rm -f -- "$authfile"' EXIT
+          printf '%s' "$GHCR_TOKEN" | skopeo login --authfile "$authfile" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          unset GHCR_TOKEN
+          python3 .github/ci-images.py publish "$RUNNER_TEMP/aegis-ci-oci" "$authfile"

@@ -1,0 +1,23 @@
+{
+  "platform": "linux/amd64",
+  "images": {
+    "node": {
+      "source": "docker.io/library/node",
+      "sourceTag": "20.20.2-bookworm-slim",
+      "sourceIndexDigest": "sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0",
+      "manifestDigest": "sha256:3d0f05455dea2c82e2f76e7e2543964c30f6b7d673fc1a83286736d44fe4c41c",
+      "configDigest": "sha256:9da6b4e352d0d5c94963eba1832408f5b7b08839cd8be9b6610c05de5118c704",
+      "versionEnv": "NODE_VERSION=20.20.2",
+      "destination": "ghcr.io/noctua76/aegis-link-ci-node"
+    },
+    "postgres": {
+      "source": "docker.io/library/postgres",
+      "sourceTag": "18",
+      "sourceIndexDigest": "sha256:768da55bc59463b98ff61568830df30af8bd092a37cd58b96de65ce3ceb8b2a1",
+      "manifestDigest": "sha256:7b85bf2b98fb1381966cd4ac59b82ac3a23280a76550c77be7e446a20a816394",
+      "configDigest": "sha256:fbd40b6bbce8784afddb55746b9104cc7f10f1620158c797b39118f41d8ac1df",
+      "versionEnv": "PG_VERSION=18.7-1.pgdg13+5",
+      "destination": "ghcr.io/noctua76/aegis-link-ci-postgres"
+    }
+  }
+}
