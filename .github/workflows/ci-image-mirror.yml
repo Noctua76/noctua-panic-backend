@@ -1,8 +1,7 @@
 name: Publish Verified CI Images
 
 on:
-  push:
-    branches: [ci/ghcr-image-bootstrap-20261216]
+  workflow_dispatch:
 
 permissions: {}
 
@@ -12,7 +11,7 @@ concurrency:
 
 jobs:
   publish:
-    if: github.repository == 'Noctua76/noctua-panic-backend' && github.ref == 'refs/heads/ci/ghcr-image-bootstrap-20261216'
+    if: github.repository == 'Noctua76/noctua-panic-backend' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     permissions:
