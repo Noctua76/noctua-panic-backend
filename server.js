@@ -10,6 +10,7 @@ const pool = require("./db");
 const { readOpenIncidentCounts } = require("./incident-attention-counts");
 const { createGuardOperationalService } = require("./operations/guard-operational");
 const { registerGuardOperationalRoutes } = require("./operations/guard-operational-routes");
+const { readWorkspaceIncident, PAGE_SIZE: guardReviewPageSize } = require("./operations/guard-workspace");
 const guardOperationalService = createGuardOperationalService({pool});
 const { createQuestionnaireRuntime } = require("./questionnaire/runtime");
 const { registerQuestionnaireRoutes } = require("./questionnaire/routes");
@@ -4969,6 +4970,13 @@ app.get(
   requireAuth,
   async (req, res) => {
     try {
+      const rawReviewOffset = req.query.review_offset;
+      const reviewOffset = rawReviewOffset === undefined ? 0 : Number(rawReviewOffset);
+      if (rawReviewOffset !== undefined && (typeof rawReviewOffset !== "string" ||
+          !/^\d+$/.test(rawReviewOffset) || reviewOffset > 1000000 || reviewOffset % guardReviewPageSize !== 0)) {
+        return res.status(400).json({ status: "error", code: "INVALID_REVIEW_OFFSET" });
+      }
+
       const tenantBypass = false;
 
       const result = await pool.query(
@@ -5057,7 +5065,7 @@ LEFT JOIN guards g
         status: "ok",
         guards: result.rows,
         operational_exclusions: await operationalExclusions(pool, req.auth.effective_company_id),
-        operational: await guardOperationalService.current(req.auth.effective_company_id),
+        operational: await guardOperationalService.current(req.auth.effective_company_id, reviewOffset),
       });
     } catch (err) {
       console.error("Active guards error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
@@ -8734,10 +8742,25 @@ aiStatus: row.incident_id
     } catch {
       console.error("SITE_MONITORING_COUNTS_UNAVAILABLE");
     }
+    const focusedId = req.query.focused_incident_id;
+    let focusedIncident;
+    const mayFocusIncident = req.auth.is_system_owner === true || req.auth.permissions?.includes("guards.view");
+    if (mayFocusIncident && typeof focusedId === "string" && /^[1-9]\d*$/.test(focusedId) && Number.isSafeInteger(Number(focusedId))) {
+      res.set("Cache-Control", "no-store");
+      try {
+        focusedIncident = {
+          id: focusedId,
+          incident: await readWorkspaceIncident(pool, req.auth.effective_company_id, focusedId, true),
+        };
+      } catch {
+        console.error("FOCUSED_INCIDENT_UNAVAILABLE");
+      }
+    }
     res.json({
       status: "ok",
       cards,
       open_incident_counts: openIncidentCounts,
+      ...(focusedIncident ? { focused_incident: focusedIncident } : {}),
     });
   } catch (err) {
     console.error("Site monitoring error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});

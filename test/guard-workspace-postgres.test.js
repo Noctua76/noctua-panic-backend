@@ -8,6 +8,7 @@ const express = require('express');
 const {sendPdf} = require('../reports/shift-reports');
 const {runMigrations} = require('../database/run-migrations');
 const {createGuardOperationalService} = require('../operations/guard-operational');
+const {readWorkspaceIncident} = require('../operations/guard-workspace');
 const {registerGuardOperationalRoutes} = require('../operations/guard-operational-routes');
 
 const url = process.env.TEST_DATABASE_URL;
@@ -81,14 +82,14 @@ test('Guards & Operations: scheduled closure, independent review receipts, audit
     registerGuardOperationalRoutes({app,pool,service,reporting:{send},requireAuth:(req,_res,next)=>{
       const mode=req.get('x-mode');
       req.auth={effective_company_id:mode==='other'?2:1,user_id:mode==='second'?2:1,username:mode==='second'?'Second':'Supervisor',
-        access_mode:mode==='read-only'?'read_only':'standard',permissions:['guards.view','exports.view',...(mode==='viewer'?[]:['guards.manage'])]};
+        access_mode:mode==='read-only'?'read_only':'standard',permissions:['guards.view','exports.view',...(mode==='no-incidents'?[]:['incidents.view']),...(mode==='viewer'?[]:['guards.manage'])]};
       next();
     }});
     server=app.listen(0,'127.0.0.1');
     await new Promise(resolve=>server.once('listening',resolve));
     const base=`http://127.0.0.1:${server.address().port}`;
     const get=async (route,mode)=>fetch(base+route,{headers:mode?{'x-mode':mode}:{}});
-    const post=async (body,mode)=>fetch(base+reviewPath,{method:'POST',headers:{'Content-Type':'application/json',...(mode?{'x-mode':mode}:{})},body:JSON.stringify(body)});
+    const post=async (body,mode,route=reviewPath)=>fetch(base+route,{method:'POST',headers:{'Content-Type':'application/json',...(mode?{'x-mode':mode}:{})},body:JSON.stringify(body)});
     const load=async()=> (await get(reviewPath)).json();
     let revision, completed;
     await t.test('distinct source patrols group by confirmed ended shift while early logout stays in Attention',async()=>{
@@ -177,6 +178,70 @@ test('Guards & Operations: scheduled closure, independent review receipts, audit
       const groups=snapshot.workspace.reviews.items.filter(r=>r.session_id>=101);
       assert.deepEqual(groups.reverse().map(r=>r.patrol_count),quantities);
       assert.equal(snapshot.guards[0].causes.length,2);
+    });
+    await t.test('shift review pages reconcile completed revisions and clamp a page that is no longer available',async()=>{
+      await pool.query(`
+        INSERT INTO guard_sessions(id,guard_id,site_id,login_time,logout_time,scheduled_shift_start,scheduled_shift_end)
+        SELECT session,1,1,shift_start,shift_start+interval '4 hours',shift_start,shift_start+interval '8 hours'
+        FROM generate_series(200,233) session
+        CROSS JOIN LATERAL (SELECT timestamp '2026-09-01 07:00'+(session-200)*interval '1 day' AS shift_start) scheduled`);
+      for(let session=200;session<=233;session++){
+        const day=new Date(Date.UTC(2026,8,1+session-200)).toISOString().slice(0,10);
+        await insertMissed(`page:${session}`,session,`${day} 08:00`);
+      }
+      const readPage=async offset=>(await service.current(1,offset)).workspace.reviews;
+      const first=await readPage(0), second=await readPage(20), third=await readPage(40);
+      assert.equal(first.count,41);
+      assert.equal(first.items.length,20);
+      assert.equal(second.count,41);
+      assert.equal(second.items.length,20);
+      assert.equal(third.count,41);
+      assert.equal(third.items.length,1);
+      const identities=[...first.items,...second.items,...third.items].map(r=>r.session_id);
+      assert.equal(new Set(identities).size,41);
+      const target=third.items[0];
+      const route=`${workspace}/reviews/${target.site_id}/${target.guard_id}/${target.session_id}`;
+      const body={action:'completed',revision:target.revision,request_id:randomUUID()};
+      // The write committed, even if its response was not read by the initiating client.
+      assert.equal((await post(body,undefined,route)).status,200);
+      const clamped=await readPage(40);
+      assert.equal(clamped.offset,20);
+      assert.equal(clamped.previous,0);
+      assert.equal(clamped.next,null);
+      assert.equal(clamped.count,40);
+      assert.equal(clamped.items.length,20);
+      assert.ok(!clamped.items.some(row=>row.session_id===target.session_id));
+      const saved=await (await get(route)).json();
+      assert.equal(saved.receipt.revision,target.revision);
+      const replay=await (await post(body,undefined,route)).json();
+      assert.equal(replay.receipt.id,saved.receipt.id);
+      const other=clamped.items[4];
+      assert.equal((await post({action:'completed',revision:other.revision,request_id:randomUUID()},'second',
+        `${workspace}/reviews/${other.site_id}/${other.guard_id}/${other.session_id}`)).status,200);
+      const refreshed=await readPage(20);
+      assert.equal(refreshed.count,39);
+      assert.equal(refreshed.items.length,19);
+      assert.ok(!refreshed.items.some(row=>row.session_id===other.session_id));
+      assert.equal((await service.current(2,20)).workspace.reviews.count,0);
+      assert.equal((await service.current(2,20)).workspace.reviews.offset,0);
+    });
+    await t.test('focused monitoring reads the exact tenant incident through external resolution even with a newer site incident',async()=>{
+      await pool.query(`INSERT INTO incidents(id,company_id,site_id,guard_ref,status,incident_ref,trigger_time)
+        VALUES(900,1,1,1,'active','SYN-900',now()-interval '10 minutes'),
+              (901,1,1,1,'active','SYN-901',now())`);
+      assert.equal((await get(workspace+'/incidents/900','no-incidents')).status,403);
+      assert.equal((await get(workspace+'/incidents/900','other')).status,404);
+      const original=await readWorkspaceIncident(pool,1,900,true);
+      assert.equal(String(original.incidentDbId),'900');
+      assert.equal(original.incidentId,'SYN-900');
+      assert.equal(original.status,'active');
+      await pool.query("UPDATE incidents SET status='in_progress' WHERE id=900");
+      assert.equal((await readWorkspaceIncident(pool,1,900,true)).status,'in_progress');
+      await pool.query("UPDATE incidents SET status='resolved',resolved_time=now() WHERE id=900");
+      assert.equal((await readWorkspaceIncident(pool,1,900,true)).status,'resolved');
+      assert.equal(await readWorkspaceIncident(pool,2,900,true),null);
+      assert.equal((await readWorkspaceIncident(pool,1,901,true)).status,'active');
+      assert.equal((await get(workspace+'/incidents/900')).status,404);
     });
   } finally {
     if(server)await new Promise(resolve=>server.close(resolve));

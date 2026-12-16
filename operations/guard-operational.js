@@ -129,7 +129,7 @@ function createGuardOperationalService({pool,logger=console}) {
   }catch(error){logger.error('GUARD_OPERATIONAL_MONITOR_UNAVAILABLE',{code:/^[0-9A-Z]{5}$/.test(error.code||'')?error.code:'INTERNAL'});if(c)await c.query('UPDATE guard_operational_runtime SET last_failure_at=clock_timestamp()').catch(()=>{});}
   finally{if(c){if(locked)await c.query("SELECT pg_advisory_unlock(hashtext('aegis:guard-operational-monitor'))").catch(()=>{});await c.query('RESET statement_timeout;RESET timezone').catch(()=>{});c.release();}running=false;}
  }
- async function current(companyId){
+ async function current(companyId,reviewOffset=0){
   try{return await readOnly(pool,async c=>{
    const runtime=(await c.query('SELECT *,clock_timestamp() AS now FROM guard_operational_runtime')).rows[0];if(!runtime)return {status:'unavailable',rules:RULES};
    const fresh=!runtime.work_backlog&&runtime.last_success_at&&new Date(runtime.now)-new Date(runtime.last_success_at)<=STALE_MS&&(!runtime.last_failure_at||runtime.last_failure_at<=runtime.last_success_at);
@@ -146,7 +146,7 @@ function createGuardOperationalService({pool,logger=console}) {
    const shifts=new Map();
    for(const h of duty.rows){const key=h.guard_id+':'+h.site_id;if(!shifts.has(key))shifts.set(key,[]);shifts.get(key).push(shiftPunctuality(h));}
    for(const row of rows.rows)row.duty_sessions=shifts.get(row.guard_id+':'+row.site_id)||[];
-   const workspace=await workspaceSnapshot(c,companyId);
+   const workspace=await workspaceSnapshot(c,companyId,reviewOffset);
    const ambiguous=workspace.assignments.count;
    return {status:fresh?'ready':'stale',activated_at:runtime.activated_at,checked_at:runtime.last_success_at,stale_after_seconds:STALE_MS/1000,workspace,ambiguous_patrols:ambiguous,coverage:{status:ambiguous?'limited':'no_known_ambiguity',ambiguous_patrols:ambiguous,checked_at:runtime.last_success_at},rules:RULES,guards:rows.rows};
   },true);}catch{return {status:'unavailable',rules:RULES};}

@@ -13,12 +13,20 @@ const reviewGroups = (where) => `
  FROM guard_ops_shift_review_patrols p WHERE ${where}
  GROUP BY p.company_id,p.site_id,p.guard_id,p.session_id,p.scheduled_shift_start,p.scheduled_shift_end,p.timezone`;
 
-const currentReviews = `WITH groups AS (${reviewGroups('p.company_id=$1')})
- SELECT g.*,count(*) OVER()::int AS total FROM groups g
+const currentReviews = `WITH groups AS (${reviewGroups('p.company_id=$1')}), pending AS MATERIALIZED (
+ SELECT g.* FROM groups g
  WHERE NOT EXISTS (SELECT 1 FROM guard_ops_shift_review_actions a
    WHERE (a.company_id,a.site_id,a.guard_id,a.session_id,a.revision)=(g.company_id,g.site_id,g.guard_id,g.session_id,g.revision)
      AND a.action='completed')
- ORDER BY g.session_id DESC,g.site_id DESC LIMIT $2 OFFSET $3`;
+), bounds AS (
+ SELECT total, LEAST($3::int, GREATEST(0, (total-1)/$2::int)*$2::int) AS page_offset
+ FROM (SELECT count(*)::int AS total FROM pending) tally
+)
+ SELECT p.*,b.total,b.page_offset FROM bounds b
+ LEFT JOIN LATERAL (
+ SELECT * FROM pending ORDER BY session_id DESC,site_id DESC LIMIT ($2::int+1) OFFSET b.page_offset
+ ) p ON true
+ ORDER BY p.session_id DESC,p.site_id DESC`;
 const currentAssignments = `WITH groups AS (
  SELECT o.site_id,s.name AS site_name,o.local_at::date::text AS day,count(*)::int AS patrol_count
  FROM guard_operational_occurrences o JOIN sites s ON (s.company_id,s.id)=(o.company_id,o.site_id) AND s.status<>'archived'
@@ -27,7 +35,15 @@ const currentAssignments = `WITH groups AS (
  SELECT *,sum(patrol_count) OVER()::int AS total FROM groups ORDER BY day DESC,site_id DESC LIMIT $2 OFFSET $3`;
 
 async function queuePage(client, company, kind, offset = 0) {
-  const {rows} = await client.query(kind === 'reviews' ? currentReviews : currentAssignments,[company,PAGE_SIZE+1,offset]);
+  if (kind === 'reviews') {
+    const {rows} = await client.query(currentReviews,[company,PAGE_SIZE,offset]);
+    const {total,page_offset:pageOffset} = rows[0];
+    const items = rows.filter(row=>row.session_id!==null).slice(0,PAGE_SIZE)
+      .map(({total,page_offset,...item})=>item);
+    return {items,count:total,offset:pageOffset,previous:pageOffset>0?Math.max(0,pageOffset-PAGE_SIZE):null,
+      next:pageOffset+PAGE_SIZE<total?pageOffset+PAGE_SIZE:null};
+  }
+  const {rows} = await client.query(currentAssignments,[company,PAGE_SIZE+1,offset]);
   return {
     items: rows.slice(0,PAGE_SIZE).map(({total, ...item}) => item),
     count: rows[0]?.total ?? (offset === 0 ? 0 : null),
@@ -35,11 +51,26 @@ async function queuePage(client, company, kind, offset = 0) {
   };
 }
 
-async function workspaceSnapshot(client, company) {
+async function workspaceSnapshot(client, company, reviewOffset = 0) {
   return {
-    reviews: await queuePage(client, company, 'reviews'),
+    reviews: await queuePage(client, company, 'reviews', reviewOffset),
     assignments: await queuePage(client, company, 'assignments'),
   };
+}
+
+// A site card represents only its latest incident. Focused monitoring tracks the
+// exact incident, including terminal state, within the same tenant and guard scope.
+async function readWorkspaceIncident(client, company, id, includeResolved = false) {
+  const {rows:[incident]} = await client.query(`SELECT i.id AS "incidentDbId",i.status,i.incident_ref AS "incidentId",
+    s.name AS site,g.full_name AS guard,i.trigger_time AS "triggerTime",i.incident_latitude AS "incidentLatitude",
+    i.incident_longitude AS "incidentLongitude",i.incident_accuracy AS "incidentAccuracy",i.incident_address AS "incidentAddress"
+    FROM incidents i JOIN sites s ON (s.company_id,s.id)=(i.company_id,i.site_id) AND s.status<>'archived'
+    JOIN guards g ON g.id=i.guard_ref AND g.access_mode='standard'
+    JOIN sites owner ON owner.id=g.site_id AND owner.company_id=i.company_id AND owner.status<>'archived'
+    JOIN companies co ON co.id=i.company_id AND co.status IN ('active','pilot')
+    WHERE i.company_id=$1 AND i.id=$2 AND (i.status IN ('active','in_progress') OR ($3 AND i.status='resolved'))`,
+    [company,id,includeResolved]);
+  return incident ?? null;
 }
 
 async function reviewDetails(client, scope, limit, offset = 0, actionLimit = limit) {
@@ -116,4 +147,4 @@ async function writeReview(client, scope, actor, input) {
   return saved;
 }
 
-module.exports = {workspaceSnapshot,queuePage,reviewDetails,writeReview,workspaceError,PAGE_SIZE,ASSIGNMENT_REASON,reviewGroups};
+module.exports = {workspaceSnapshot,queuePage,readWorkspaceIncident,reviewDetails,writeReview,workspaceError,PAGE_SIZE,ASSIGNMENT_REASON,reviewGroups};

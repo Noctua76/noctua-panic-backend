@@ -1,6 +1,6 @@
 const {readOnly, connectBounded} = require('./guard-operational');
 const {OWNERS_SQL} = require('./guard-operational-discovery');
-const {workspaceError, queuePage, reviewDetails, writeReview, reviewGroups, ASSIGNMENT_REASON, PAGE_SIZE} = require('./guard-workspace');
+const {workspaceError, queuePage, readWorkspaceIncident, reviewDetails, writeReview, reviewGroups, ASSIGNMENT_REASON, PAGE_SIZE} = require('./guard-workspace');
 const {withOperationalExport, secureRenderer, escape, MAX_RECORDS, MAX_ACTIONS, MAX_HTML_BYTES} = require('../reports/guard-operational-report');
 const {pdfShell,sendPdf} = require('../reports/shift-reports');
 
@@ -188,16 +188,10 @@ function registerGuardWorkspaceRoutes({app,pool,route,integer,date,puppeteer,sen
   app.get(root+'/incidents/:id',...route(async(req,res,company)=>{
     if(req.auth.is_system_owner!==true&&!req.auth.permissions?.includes('incidents.view'))throw workspaceError(403,'PERMISSION_DENIED');
     const id=integer(req.params.id,Number.MAX_SAFE_INTEGER);
-    const {rows:[incident]}=await readOnly(pool,c=>c.query(`SELECT i.id AS "incidentDbId",i.status,i.incident_ref AS "incidentRef",
-      s.name AS site,g.full_name AS guard,i.trigger_time AS "triggerTime",i.incident_latitude AS "incidentLatitude",
-      i.incident_longitude AS "incidentLongitude",i.incident_accuracy AS "incidentAccuracy",i.incident_address AS "incidentAddress"
-      FROM incidents i JOIN sites s ON (s.company_id,s.id)=(i.company_id,i.site_id) AND s.status<>'archived'
-      JOIN guards g ON g.id=i.guard_ref AND g.access_mode='standard'
-      JOIN sites owner ON owner.id=g.site_id AND owner.company_id=i.company_id AND owner.status<>'archived'
-      JOIN companies co ON co.id=i.company_id AND co.status IN ('active','pilot')
-      WHERE i.company_id=$1 AND i.id=$2 AND i.status IN ('active','in_progress')`,[company,id]));
+    const incident=await readOnly(pool,c=>readWorkspaceIncident(c,company,id));
     if(!incident)throw workspaceError(404,'LIVE_INCIDENT_NOT_FOUND');
-    res.json({status:'ok',incident});
+    const {incidentId,...details}=incident;
+    res.json({status:'ok',incident:{...details,incidentRef:incidentId}});
   }));
 
   const reviewPath=root+'/reviews/:site/:guard/:session';
