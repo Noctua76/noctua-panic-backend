@@ -42,14 +42,14 @@ async function workspaceSnapshot(client, company) {
   };
 }
 
-async function reviewDetails(client, scope, limit, offset = 0) {
+async function reviewDetails(client, scope, limit, offset = 0, actionLimit = limit) {
   const keys = [scope.company,scope.site,scope.guard,scope.session];
   const where = '(p.company_id,p.site_id,p.guard_id,p.session_id)=($1,$2,$3,$4)';
   const {rows:[current]} = await client.query(reviewGroups(where), keys);
   const completed = await client.query(`SELECT id,revision,at,actor_name,actor_user_id,note,
       snapshot->'review' AS review FROM guard_ops_shift_review_actions
       WHERE (company_id,site_id,guard_id,session_id)=($1,$2,$3,$4) AND action='completed'
-      AND ($5::text IS NULL OR revision=$5) ORDER BY id DESC LIMIT $6 OFFSET $7`,[...keys,scope.revision||null,limit+1,offset]);
+      AND ($5::text IS NULL OR revision=$5) ORDER BY id DESC LIMIT $6 OFFSET $7`,[...keys,scope.revision||null,actionLimit+1,offset]);
   let coordination;
   if (scope.revision || !current) {
     const {rows:[saved]} = await client.query(`SELECT id,revision,at,actor_name,actor_user_id,note,snapshot
@@ -75,9 +75,11 @@ async function reviewDetails(client, scope, limit, offset = 0) {
   const items = patrols.slice(0,limit);
   const notes = (await client.query(`SELECT id,revision,at,actor_name,actor_user_id,note FROM guard_ops_shift_review_actions
     WHERE (company_id,site_id,guard_id,session_id)=($1,$2,$3,$4) AND action='note'
-    AND ($5::text IS NULL OR revision=$5) ORDER BY id DESC LIMIT $6 OFFSET $7`,[...keys,scope.revision||null,limit+1,offset])).rows;
-  return {review, current_revision:current?.revision??null, receipt, patrols:items, notes:notes.slice(0,limit),
-    revisions:completed.rows.slice(0,limit), next:[patrols,notes,completed.rows].some(list=>list.length>limit)?offset+limit:null};
+    AND ($5::text IS NULL OR revision=$5) ORDER BY id DESC LIMIT $6 OFFSET $7`,[...keys,scope.revision||null,actionLimit+1,offset])).rows;
+  const moreRecords=patrols.length>limit;
+  const moreActions=notes.length>actionLimit || completed.rows.length>actionLimit;
+  return {review, current_revision:current?.revision??null, receipt, patrols:items, notes:notes.slice(0,actionLimit),
+    revisions:completed.rows.slice(0,actionLimit), moreRecords, moreActions, next:moreRecords||moreActions?offset+limit:null};
 }
 
 async function writeReview(client, scope, actor, input) {

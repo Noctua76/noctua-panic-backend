@@ -31,7 +31,7 @@ async function getActions(client, company, ids, limit, offset = 0) {
   return rows;
 }
 
-async function assignmentDetails(client, company, site, day, limit, offset = 0, withCandidates = true) {
+async function assignmentDetails(client, company, site, day, limit, offset = 0, actionLimit = limit) {
   const {rows} = await client.query(`WITH past AS (
     SELECT DISTINCT ON (occurrence_id) occurrence_id,active,at,basis,occurrence FROM guard_ops_assignment_history
     WHERE company_id=$1 AND site_id=$2 AND local_day=$3 ORDER BY occurrence_id,id DESC)
@@ -41,7 +41,7 @@ async function assignmentDetails(client, company, site, day, limit, offset = 0, 
   const keys = rows.slice(0,limit).map(row=>row.occurrence.correction_key);
   const [history,corrections] = await Promise.all([
     client.query(`SELECT id,occurrence_id,active,at,basis FROM guard_ops_assignment_history
-      WHERE company_id=$1 AND site_id=$2 AND local_day=$3 ORDER BY id DESC LIMIT $4 OFFSET $5`,[company,site,day,limit+1,offset]),
+      WHERE company_id=$1 AND site_id=$2 AND local_day=$3 ORDER BY id DESC LIMIT $4 OFFSET $5`,[company,site,day,actionLimit+1,offset]),
     client.query(`SELECT pc.id,pc.occurrence_key,pc.corrected_at,pc.corrected_by,pc.original_value,pc.corrected_value,pc.reason,
         COALESCE(to_jsonb(u)->>'full_name',to_jsonb(u)->>'username') AS actor_name
        FROM patrol_corrections pc LEFT JOIN users u ON u.id=pc.corrected_by
@@ -54,21 +54,25 @@ async function assignmentDetails(client, company, site, day, limit, offset = 0, 
     random_occurrence_id:occurrence.random_occurrence_id,point_id:occurrence.point_id,scheduled_at:occurrence.scheduled_at,
     timezone:occurrence.timezone,local_at:occurrence.local_at,correction_key:occurrence.correction_key,
   }));
-  if (withCandidates && items.some(row=>row.active)) {
+  if (items.some(row=>row.active)) {
+    const candidateLimit = actionLimit===limit?20:MAX_ACTIONS;
     // Use the same eligibility window as assessment. A reassessment may still be pending.
     const candidates = await client.query(`SELECT p.occurrence_id,gs.session_id,gs.guard_id,g.full_name
       FROM jsonb_to_recordset($3::jsonb) p(occurrence_id bigint,local_at text)
-      CROSS JOIN LATERAL (${OWNERS_SQL.replace('$3::timestamp','p.local_at::timestamp').replace('LIMIT 2','ORDER BY gs.id LIMIT 21')}) gs
-      JOIN guards g ON g.id=gs.guard_id ORDER BY p.occurrence_id,gs.session_id`,
-      [company,site,JSON.stringify(items.filter(row=>row.active))]);
+      CROSS JOIN LATERAL (${OWNERS_SQL.replace('$3::timestamp','p.local_at::timestamp').replace('LIMIT 2','ORDER BY gs.id LIMIT $4')}) gs
+      JOIN guards g ON g.id=gs.guard_id ORDER BY p.occurrence_id,gs.session_id LIMIT $5`,
+      [company,site,JSON.stringify(items.filter(row=>row.active)),candidateLimit+1,MAX_ACTIONS+1]);
+    if (actionLimit!==limit&&candidates.rows.length>MAX_ACTIONS)throw workspaceError(413,'WORKSPACE_PDF_LIMIT');
     for (const item of items) {
       const current = candidates.rows.filter(row=>String(row.occurrence_id)===String(item.occurrence_id));
-      item.candidates = current.length>=2?current.slice(0,20):[];
-      item.candidates_more = current.length>20;
+      item.candidates = current.length>=2?current.slice(0,candidateLimit):[];
+      item.candidates_more = current.length>candidateLimit;
     }
   }
-  return {items,history:history.rows.slice(0,limit),corrections:corrections.rows,
-    next:rows.length>limit||history.rows.length>limit?offset+limit:null};
+  const moreRecords=rows.length>limit;
+  const moreActions=history.rows.length>actionLimit;
+  return {items,history:history.rows.slice(0,actionLimit),corrections:corrections.rows,moreRecords,moreActions,
+    next:moreRecords||moreActions?offset+limit:null};
 }
 
 async function workspaceHistory(client, company, kind, query, offset, limit) {
@@ -210,10 +214,12 @@ function registerGuardWorkspaceRoutes({app,pool,route,integer,date,puppeteer,sen
     const scope=scopeOf(req,company);
     await showPdf(req,res,company,'Aegis Link · Shift Review',async c=>{
       await requireSite(c,company,scope.site);
-      const data=await reviewDetails(c,scope,MAX_RECORDS);
-      if(data.next!==null)throw workspaceError(413,'WORKSPACE_PDF_LIMIT');
-      const actions=await getActions(c,company,data.patrols.map(p=>p.history_id),MAX_ACTIONS);
-      if(actions.length+data.notes.length+data.revisions.length>MAX_ACTIONS)throw workspaceError(413,'WORKSPACE_ACTION_LIMIT');
+      const data=await reviewDetails(c,scope,MAX_RECORDS,0,MAX_ACTIONS);
+      if(data.moreRecords)throw workspaceError(413,'WORKSPACE_PDF_LIMIT');
+      const remaining=MAX_ACTIONS-data.notes.length-data.revisions.length;
+      if(data.moreActions||remaining<0)throw workspaceError(413,'WORKSPACE_ACTION_LIMIT');
+      const actions=await getActions(c,company,data.patrols.map(p=>p.history_id),remaining);
+      if(actions.length>remaining)throw workspaceError(413,'WORKSPACE_ACTION_LIMIT');
       return reviewReport(data,actions);
     });
   }));
@@ -251,9 +257,9 @@ function registerGuardWorkspaceRoutes({app,pool,route,integer,date,puppeteer,sen
     await showPdf(req,res,company,'Aegis Link · Assignment Investigation',async c=>{
       await requireSite(c,company,site);
       const {rows:[siteInfo]}=await c.query('SELECT name FROM sites WHERE company_id=$1 AND id=$2',[company,site]);
-      const data=await assignmentDetails(c,company,site,day,MAX_RECORDS);
-      if(data.next!==null||data.items.some(item=>item.candidates_more))throw workspaceError(413,'WORKSPACE_PDF_LIMIT');
-      if(data.history.length+data.corrections.length>MAX_ACTIONS)throw workspaceError(413,'WORKSPACE_ACTION_LIMIT');
+      const data=await assignmentDetails(c,company,site,day,MAX_RECORDS,0,MAX_ACTIONS);
+      if(data.moreRecords||data.items.some(item=>item.candidates_more))throw workspaceError(413,'WORKSPACE_PDF_LIMIT');
+      if(data.moreActions||data.history.length+data.corrections.length>MAX_ACTIONS)throw workspaceError(413,'WORKSPACE_ACTION_LIMIT');
       return assignmentReport(data,day,siteInfo.name);
     });
   }));

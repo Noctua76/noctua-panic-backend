@@ -159,6 +159,11 @@ test('Guards & Operations: scheduled closure, independent review receipts, audit
       assert.equal(history.history[0].basis,'reassessment');
       await savePdf(await get(detail+'/pdf'),'Assignment-Investigation.pdf');
       assert.match(reportHtml.at(-1),/Multiple eligible guard sessions/);
+      await pool.query(`INSERT INTO guard_ops_assignment_history(company_id,occurrence_id,site_id,local_day,at,active,basis,occurrence)
+        SELECT company_id,id,site_id,local_at::date,clock_timestamp(),false,'fixture audit action',to_jsonb(o)
+        FROM guard_operational_occurrences o CROSS JOIN generate_series(1,51) WHERE source_key='test:ambiguous:2'`);
+      assert.equal((await get(detail+'/pdf')).status,200);
+      assert.equal((reportHtml.at(-1).match(/fixture audit action/g)||[]).length,51);
     });
     await t.test('63 analogous historical patrols group into six distinct shifts with no live Attention accumulation',async()=>{
       const quantities=[13,11,12,11,11,5];
