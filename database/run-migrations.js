@@ -28,6 +28,7 @@ const MIGRATIONS = [
   "2026-12-13-shift-report-video.sql",
   "2026-12-14-nyra-video-lifecycle.sql",
   "2026-12-15-video-audio-resilience.sql",
+  "2026-12-16-shift-video-general-availability.sql",
 ];
 
 async function runMigrations(pool) {
