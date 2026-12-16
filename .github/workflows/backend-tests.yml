@@ -2,6 +2,7 @@ name: Backend Tests
 
 on:
   push:
+    branches-ignore: [ci/ghcr-image-bootstrap-20261216]
   pull_request:
     branches: [main]
 
