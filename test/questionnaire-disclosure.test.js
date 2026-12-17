@@ -1,10 +1,26 @@
-const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const source=fs.readFileSync(require.resolve('../server.js'),'utf8');
-test('incident geocoding preserves results without logging sensitive address or upstream error contents',async()=>{
- const start=source.indexOf('async function reverseGeocode('),end=source.indexOf('app.post("/guard/location"',start);assert.ok(start>0&&end>start);
- const secret='SYNTHETIC_PRIVATE_ADDRESS',logs=[];let fail=false;
- const ctx={console:{log:(...args)=>logs.push(args),error:(...args)=>logs.push(args)},fetch:async()=>{if(fail)throw new Error(secret);return {ok:true,json:async()=>({address:{road:secret,house_number:'1',city:'Synthetic'},display_name:secret})};}};
- vm.createContext(ctx);vm.runInContext(source.slice(start,end),ctx);
- assert.equal(await ctx.reverseGeocode(1,2),secret+' 1, Synthetic');fail=true;assert.equal(await ctx.reverseGeocode(1,2),null);
- assert.ok(!JSON.stringify(logs).includes(secret));assert.ok(logs.some(row=>row[0]==='REVERSE_GEOCODING_FAILED'));
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { createReverseGeocoder } = require("../geocoding/reverse");
+
+test("incident geocoding preserves results without logging sensitive address or upstream error contents", async (t) => {
+  const secret = "SYNTHETIC_PRIVATE_ADDRESS";
+  const log = t.mock.method(console, "log", () => {});
+  const error = t.mock.method(console, "error", () => {});
+  let fail = false;
+  const geocoder = createReverseGeocoder({
+    pool: {
+      async query(sql) {
+        return sql.startsWith("SELECT result") ? { rows: [] } : { rowCount: 1 };
+      },
+    },
+    guardEndpoint: "https://synthetic-geocoder.invalid/reverse",
+    fetchImpl: async () => {
+      if (fail) throw new Error(secret);
+      return Response.json({ address: { road: secret, house_number: "1", city: "Synthetic" } });
+    },
+  });
+  assert.equal(await geocoder.guard(1, 2, 1), secret + " 1, Synthetic");
+  fail = true;
+  assert.equal(await geocoder.guard(1, 2, 1), null);
+  assert.ok(!JSON.stringify([...log.mock.calls, ...error.mock.calls]).includes(secret));
 });

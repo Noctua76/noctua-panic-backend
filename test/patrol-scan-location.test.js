@@ -5,6 +5,7 @@ const { once } = require("node:events");
 const { createDashboardRbac } = require("../auth/dashboard-rbac");
 const { sensitiveResponseCache } = require("../security/sensitive-response-cache");
 const { createPatrolScanLocationHandler } = require("../patrol/scan-location");
+const { createReverseGeocoder, USER_AGENT } = require("../geocoding/reverse");
 
 const privateEndpoint = "https://synthetic-geocoder.invalid/reverse";
 
@@ -13,6 +14,8 @@ async function fixture(t, { reverseEndpoint = privateEndpoint, responseAddress, 
   const requests = [];
   const pool = {
     async query(sql, params) {
+      if (sql.includes("SELECT result FROM reverse_geocode_cache")) return { rows: [] };
+      if (sql.includes("reverse_geocode_gate") || sql.includes("INSERT INTO reverse_geocode_cache")) return { rowCount: 1 };
       assert.match(sql, /^\s*SELECT scan\.latitude, scan\.longitude/);
       assert.match(sql, /WHERE scan\.id = \$1 AND scan\.site_id = \$2 AND site\.company_id = \$3/);
       reads.push(params);
@@ -37,7 +40,7 @@ async function fixture(t, { reverseEndpoint = privateEndpoint, responseAddress, 
     };
     next();
   }, createDashboardRbac({ pool }).requirePermission("patrols.view"),
-  createPatrolScanLocationHandler({ pool, reverseEndpoint, fetchImpl }));
+  createPatrolScanLocationHandler({ pool, geocoder: createReverseGeocoder({ pool, patrolEndpoint: reverseEndpoint, fetchImpl }) }));
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -50,13 +53,16 @@ async function fixture(t, { reverseEndpoint = privateEndpoint, responseAddress, 
 
 test("scan location uses the authorized record's exact GPS and returns a full address when available", async (t) => {
   const { read, requests, reads } = await fixture(t, {
-    responseAddress: { road: "Synthetic Avenue", house_number: "12", suburb: "Synthetic District", postcode: "123 45" },
+    responseAddress: {
+      road: "Synthetic Avenue", house_number: "12", suburb: "Synthetic District",
+      city: "Synthetic City", postcode: "123 45", country: "Synthetic Country",
+    },
   });
   const response = await read("/8/scans/10/location?lat=38&lon=24");
   assert.equal(response.status, 200);
   assert.match(response.headers.get("cache-control"), /no-store/);
   assert.deepEqual(await response.json(), {
-    status: "ok", location: { kind: "address", label: "Synthetic Avenue 12, 123 45 Synthetic District" },
+    status: "ok", location: { kind: "address", label: "Synthetic Avenue 12, 123 45 Synthetic City, Synthetic Country" },
   });
   assert.deepEqual(reads, [[10, 8, 2]]);
   assert.equal(requests.length, 1);
@@ -91,9 +97,21 @@ test("scan lookup checks auth, permission, site and tenant before using the geoc
   assert.deepEqual(requests, []);
 });
 
-test("public Nominatim, absent configuration and provider failure return unavailable safely", async (t) => {
+test("the configured public reverse endpoint works and identifies Aegis Link", async (t) => {
+  const { read, requests } = await fixture(t, {
+    reverseEndpoint: "https://nominatim.openstreetmap.org/reverse",
+    responseAddress: { town: "Synthetic Town" },
+  });
+  assert.deepEqual((await (await read()).json()).location, { kind: "area", label: "Synthetic Town" });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url.href.split("?")[0], "https://nominatim.openstreetmap.org/reverse");
+  assert.equal(requests[0].url.searchParams.get("zoom"), "18");
+  assert.equal(requests[0].options.headers["User-Agent"], USER_AGENT);
+});
+
+test("absent or invalid endpoints and provider failure return unavailable safely", async (t) => {
   const unavailable = { kind: "unavailable", label: null };
-  for (const reverseEndpoint of ["", "https://nominatim.openstreetmap.org/reverse", "https://nominatim.openstreetmap.org./reverse"]) {
+  for (const reverseEndpoint of ["", "http://nominatim.openstreetmap.org/reverse", "https://nominatim.openstreetmap.org/search"]) {
     const { read, requests } = await fixture(t, { reverseEndpoint });
     assert.deepEqual((await (await read()).json()).location, unavailable);
     assert.deepEqual(requests, []);
