@@ -43,13 +43,8 @@ const {
   generateRandomPatrolsForCurrentLocalDay,
 } = require("./patrol/random-patrols");
 const { PATROL_TIMING } = require("./patrol/lifecycle");
-const { createPatrolScanLocationHandler } = require("./patrol/scan-location");
-const { createReverseGeocoder } = require("./geocoding/reverse");
-const reverseGeocoder = createReverseGeocoder({
-  pool,
-  patrolEndpoint: process.env.PATROL_SCAN_REVERSE_GEOCODE_URL,
-  guardEndpoint: process.env.GUARD_REVERSE_GEOCODE_URL ?? process.env.PATROL_SCAN_REVERSE_GEOCODE_URL,
-});
+const { createPatrolScanLocation } = require("./patrol/scan-location");
+const patrolScanLocation = createPatrolScanLocation({ pool, reverseEndpoint: process.env.PATROL_SCAN_REVERSE_GEOCODE_URL });
 const { createShiftReportsRouter } = require("./reports/shift-reports");
 const { createShiftReportVideoRuntime } = require("./reports/video/routes");
 const { createSupabaseGuardReportsStorage } = require("./storage/supabase-storage");
@@ -8010,7 +8005,7 @@ app.use(createRandomPatrolRouter({
 app.get("/patrols/sites/:siteId/scans/:scanId/location",
   requireAuth,
   dashboardRbac.requirePermission("patrols.view"),
-  createPatrolScanLocationHandler({ pool, geocoder: reverseGeocoder })
+  patrolScanLocation.handle
 );
 
 const shiftReportVideo = createShiftReportVideoRuntime({
@@ -8218,7 +8213,7 @@ const {
     accuracy !== null && accuracy !== undefined ? Math.round(Number(accuracy)) : null,
     battery !== null && battery !== undefined ? Math.round(Number(battery)) : null,
     latitude && longitude
-  ? await reverseGeocode(latitude, longitude, companyId)
+  ? await reverseGeocode(latitude, longitude)
   : locationAddress || null,
     triggeredAt || alertTime,
     ...(questionnaireRuntime.enabled ? [sessionId] : [])
@@ -12618,6 +12613,7 @@ END AS patrol_status,
     res.json({
       status: "ok",
       sites: result.rows,
+      scan_location_enabled: patrolScanLocation.enabled,
       archived_history_sites: (await pool.query(`SELECT id AS site_id,site_code,name AS site_name,location AS site_location,status AS site_status
         FROM sites WHERE company_id=$1 AND status='archived' ORDER BY id`,[req.auth.effective_company_id])).rows,
     });
@@ -12755,8 +12751,66 @@ app.get("/patrol-points/:id/qr", requireAuth, async (req, res) => {
   }
 });
 
-async function reverseGeocode(latitude, longitude, companyId) {
-  return reverseGeocoder.guard(latitude, longitude, companyId);
+async function reverseGeocode(latitude, longitude) {
+  try {
+    const url =
+      `https://nominatim.openstreetmap.org/reverse?format=jsonv2` +
+      `&lat=${latitude}` +
+      `&lon=${longitude}` +
+      `&zoom=19` +
+      `&addressdetails=1` +
+      `&accept-language=el`;
+
+    const response = await fetch(url, {
+  headers: {
+    "User-Agent": "AegisLinkSecurityOperations/1.0",
+    "Accept": "application/json",
+    "Accept-Language": "el-GR,el;q=0.9,en;q=0.8"
+  }
+});
+
+    if (!response.ok) {
+      console.error("Reverse geocoding HTTP error:");
+      return null;
+    }
+
+    const data = await response.json();
+
+    const road =
+      data.address?.road ||
+      data.address?.pedestrian ||
+      data.address?.footway ||
+      data.address?.path ||
+      "";
+
+    const houseNumber = data.address?.house_number || "";
+
+    const area =
+      data.address?.suburb ||
+      data.address?.neighbourhood ||
+      data.address?.quarter ||
+      data.address?.village ||
+      data.address?.town ||
+      data.address?.city ||
+      data.address?.municipality ||
+      "";
+
+    const streetWithNumber = [road, houseNumber].filter(Boolean).join(" ");
+    const shortAddress = [streetWithNumber, area].filter(Boolean).join(", ");
+
+    if (shortAddress) {
+      return shortAddress;
+    }
+
+    if (data.display_name) {
+      return data.display_name;
+    }
+
+    return null;
+  } catch (err) {
+    console.error("REVERSE_GEOCODING_FAILED");
+    return null;
+  }
 }
 
 app.post("/guard/location", requireGuardAuth, async (req, res) => {
@@ -12821,7 +12875,7 @@ const needsReverseGeocoding = shouldReverseGeocodeLocation({
 
 if (needsReverseGeocoding) {
   try {
-    locationAddress = await reverseGeocode(parsedLatitude, parsedLongitude, req.guard.company_id);
+    locationAddress = await reverseGeocode(parsedLatitude, parsedLongitude);
   } catch (geoErr) {
     console.error("Reverse geocoding skipped:", {code: /^[0-9A-Z]{5}$/.test(geoErr?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(geoErr?.code) ? geoErr.code : 'INTERNAL'});
     locationAddress = null;
@@ -14707,7 +14761,6 @@ async function startBackend() {
   shiftReportVideo.start();
 
   setInterval(() => {
-    reverseGeocoder.pruneExpired().catch(() => console.error("REVERSE_GEOCODE_CACHE_PRUNE_FAILED"));
     refreshTemporaryAccessExpirations().catch((error) => {
       console.error("Temporary access expiration refresh failed:", {code: /^[0-9A-Z]{5}$/.test(error?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(error?.code) ? error.code : 'INTERNAL'});
     });
