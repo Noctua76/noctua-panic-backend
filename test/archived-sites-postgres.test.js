@@ -92,6 +92,27 @@ test('archived sites: production-schema lifecycle, live readers, write races and
   for(const site of [1,2])assert.equal(await enforceOperationalSiteAccess({method:'POST',path:'/settings/sites/'+site+'/patrol-points',auth:{effective_company_id:1}},response(),pool),false);
   for(const endpoint of ['/incidents/resolved','/patrols/missed-history','/patrols/completed-history','/guards/shifts/history','/settings/sites/3/restore'])assert.equal(await enforceOperationalSiteAccess({method:'GET',path:endpoint,auth:{effective_company_id:1}},response(),pool),false);
  });
+ await t.test('Last Patrol selects the scan ID, timestamp, checkpoint and GPS from the same row',async()=>{
+  const client=await pool.connect();
+  try{
+   await client.query('BEGIN');
+   await client.query(`INSERT INTO patrol_points(id,site_id,point_name,active) VALUES(81,1,'Synthetic selected checkpoint',true);
+    INSERT INTO patrol_logs(id,site_id,guard_id,point_id,patrol_time,latitude,longitude) VALUES
+      (81,1,1,1,'2030-01-02T03:04:05',38,24),
+      (82,1,1,81,'2030-01-02T03:04:05',0,23.5),
+      (83,1,1,1,NULL,39,25)`);
+   const res=response();
+   await handler('/patrols/sites',client)({auth:{effective_company_id:1}},res);
+   assert.equal(res.statusCode,200,JSON.stringify(res.body));
+   const site=res.body.sites.find(row=>row.site_id===1);
+   assert.equal(site.last_patrol_id,82);
+   assert.equal(site.last_patrol_point,'Synthetic selected checkpoint');
+   assert.equal(site.last_patrol_latitude,'0');
+   assert.equal(site.last_patrol_longitude,'23.5');
+   const {rows:[selected]}=await client.query('SELECT patrol_time FROM patrol_logs WHERE id=$1',[site.last_patrol_id]);
+   assert.equal(site.last_patrol.valueOf(),selected.patrol_time.valueOf());
+  }finally{await client.query('ROLLBACK');client.release();}
+ });
  await t.test('actual guard login and existing authenticated session reject archived sites before operational effects',async()=>{
   const {archivedSiteResponse}=require('../operations/site-lifecycle-policy');
   const login=handler('/guard/login',pool,{crypto:require('node:crypto'),bcrypt:{compare:async()=>true},authProtection:{getThrottle:async()=>null,recordSuccess:async()=>{}},archivedSiteResponse,INVALID_ACCOUNT_PASSWORD_HASH:'SYNTHETIC',rejectInvalidCredentials:()=>assert.fail('Synthetic valid password must reach site gate')});
