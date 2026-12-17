@@ -65,17 +65,49 @@ const sharedFields = `
   i.incident_location_timestamp AT TIME ZONE current_setting('TimeZone') AS location_at,
   i.ai_summary, i.needs_support
 `;
+// A terminal result replaces earlier stages of the same call. Keep distinct
+// outcomes for different calls, without returning provider IDs or recipients.
 const evidenceJoin = `LEFT JOIN LATERAL (
-  SELECT bool_or(e.sms_sent > 0) AS sms_sent, bool_or(e.sms_failed > 0) AS sms_failed,
-    bool_or(e.sms_submitted > 0) AS sms_submitted,
-    bool_or(e.event_type = 'VOICE_WEBHOOK' AND e.status = 'completed') AS voice_completed,
-    bool_or(e.event_type = 'VOICE_WEBHOOK' AND e.status = 'answered') AS voice_answered,
-    bool_or(e.event_type = 'VOICE_WEBHOOK' AND e.status = 'ringing') AS voice_ringing,
-    bool_or(e.event_type = 'VOICE_CALL_SUBMITTED' OR e.voice_submitted > 0) AS voice_submitted,
-    bool_or(e.voice_failed > 0) AS voice_failed
-  FROM alert_events e
-  WHERE e.incident_id = i.id AND (e.company_id = s.company_id OR
-    (e.company_id IS NULL AND (e.site_id IS NULL OR e.site_id = s.id)))
+  WITH incident_events AS MATERIALIZED (
+    SELECT e.id, e.event_type, e.status, e.provider_call_uuid, e.created_at,
+      e.sms_sent, e.sms_failed, e.sms_submitted, e.voice_submitted, e.voice_failed
+    FROM alert_events e
+    WHERE e.incident_id = i.id AND (e.company_id = s.company_id OR
+      (e.company_id IS NULL AND (e.site_id IS NULL OR e.site_id = s.id)))
+  ), voice_events AS (
+    SELECT id, created_at, NULLIF(provider_call_uuid, '') AS call_uuid,
+      CASE event_type
+        WHEN 'VOICE_CALL_SUBMITTED' THEN 'submitted'
+        WHEN 'VOICE_CALL_FAILED' THEN 'failed'
+        ELSE lower(btrim(status))
+      END AS outcome
+    FROM incident_events
+    WHERE event_type IN ('VOICE_CALL_SUBMITTED', 'VOICE_CALL_FAILED', 'VOICE_WEBHOOK')
+  ), ranked_voice_events AS (
+    SELECT *, CASE
+      WHEN outcome IN ('completed', 'unanswered', 'busy', 'failed', 'rejected', 'cancelled',
+        'timeout', 'expired', 'undeliverable') THEN 5
+      WHEN outcome = 'answered' THEN 4 WHEN outcome = 'ringing' THEN 3
+      WHEN outcome = 'started' THEN 2 WHEN outcome = 'submitted' THEN 1
+      ELSE 0 END AS precedence
+    FROM voice_events
+  ), call_outcomes AS (
+    SELECT DISTINCT ON (call_uuid, CASE WHEN call_uuid IS NULL THEN id END) outcome, precedence
+    FROM ranked_voice_events
+    WHERE precedence > 0
+    ORDER BY call_uuid, CASE WHEN call_uuid IS NULL THEN id END,
+      precedence DESC, created_at DESC NULLS LAST, id DESC
+  ), voice_outcomes AS (
+    SELECT string_agg(initcap(outcome), ' · ' ORDER BY precedence DESC, (outcome = 'completed') DESC, outcome) AS label
+    FROM (SELECT DISTINCT outcome, precedence FROM call_outcomes) outcomes
+  )
+  SELECT bool_or(sms_sent > 0) AS sms_sent, bool_or(sms_failed > 0) AS sms_failed,
+    bool_or(sms_submitted > 0) AS sms_submitted,
+    COALESCE((SELECT label FROM voice_outcomes),
+      CASE WHEN bool_or(voice_submitted > 0) AND bool_or(voice_failed > 0) THEN 'Submitted · Failed'
+        WHEN bool_or(voice_submitted > 0) THEN 'Submitted'
+        WHEN bool_or(voice_failed > 0) THEN 'Failed' END) AS voice
+  FROM incident_events
 ) channels ON true`;
 const resolutionJoin = `LEFT JOIN LATERAL (
   SELECT supervisor_name, supervisor_notified, supervisor_notes, guard_contacted, guard_contacted_name, guard_notes,
@@ -89,9 +121,7 @@ const channels = `
   CASE WHEN channels.sms_sent AND channels.sms_failed THEN 'Partially sent'
     WHEN channels.sms_sent THEN 'Sent' WHEN channels.sms_failed THEN 'Failed'
     WHEN channels.sms_submitted THEN 'Submitted' END AS sms,
-  CASE WHEN channels.voice_completed THEN 'Completed' WHEN channels.voice_answered THEN 'Answered'
-    WHEN channels.voice_ringing THEN 'Ringing' WHEN channels.voice_submitted THEN 'Submitted'
-    WHEN channels.voice_failed THEN 'Failed' END AS voice`;
+  channels.voice`;
 
 const matchesQuery = `($2::int IS NULL OR s.id = $2) AND (
   $3 = '' OR strpos(lower(COALESCE(i.incident_ref, '#' || i.id)), lower($3)) > 0

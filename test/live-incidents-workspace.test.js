@@ -23,7 +23,7 @@ test('workspace filter validation and existing route permissions', async () => {
 
 test('PostgreSQL: workspace exact scope, same-site queue, stable pages, channels and civil-date history', {
   skip: !process.env.TEST_DATABASE_URL && 'TEST_DATABASE_URL is not configured',
-}, async () => {
+}, async t => {
   const pool = new Pool({connectionString:process.env.TEST_DATABASE_URL});
   const conn = await pool.connect();
   const schema = 'li_' + randomBytes(8).toString('hex');
@@ -39,7 +39,8 @@ test('PostgreSQL: workspace exact scope, same-site queue, stable pages, channels
         incident_accuracy int, incident_battery_level int, incident_address text, incident_location_timestamp timestamp,
         ai_summary text, needs_support boolean);
       CREATE TABLE alert_events(id serial, incident_id bigint, company_id int, site_id int, event_type text,status text,
-        sms_sent int,sms_failed int,sms_submitted int,voice_submitted int,voice_failed int);
+        sms_sent int,sms_failed int,sms_submitted int,voice_submitted int,voice_failed int,
+        provider_call_uuid text,created_at timestamp DEFAULT now());
       CREATE TABLE incident_resolution_actions(id serial, incident_id bigint, supervisor_name text, supervisor_notified bool,
         supervisor_notes text, guard_contacted bool,guard_contacted_name text,guard_notes text,residence_contacted bool,
         residence_contacted_name text,residence_notes text,admin_notes text,approved_by text,approved_at timestamp);
@@ -98,6 +99,49 @@ test('PostgreSQL: workspace exact scope, same-site queue, stable pages, channels
     assert.equal((await open(1, {site_id:'102', workspace:'in_progress'})).total, 2);
     assert.equal((await readIncidentDetail(conn, 1, '14')).site_id, 102);
     for (const id of ['16','17','21']) assert.equal(await readIncidentDetail(conn, 1, id), null);
+    await t.test('terminal webhook supersedes ringing for the same call on the queue and detail', async () => {
+      await conn.query(`
+        INSERT INTO alert_events(incident_id,company_id,site_id,provider_call_uuid,event_type,status,created_at)
+        VALUES
+          (12,1,101,'unanswered-call','VOICE_CALL_SUBMITTED','submitted','2026-12-17 10:00:00'),
+          (12,1,101,'unanswered-call','VOICE_WEBHOOK','ringing','2026-12-17 10:00:01'),
+          (12,1,101,'unanswered-call','VOICE_WEBHOOK','unanswered','2026-12-17 10:00:02'),
+          (12,1,101,'unanswered-call','VOICE_WEBHOOK','ringing','2026-12-17 10:00:03'),
+          (12,2,201,'unanswered-call','VOICE_WEBHOOK','completed','2026-12-17 10:00:04'),
+          (13,1,101,'busy-call','VOICE_WEBHOOK','ringing','2026-12-17 10:00:00'),
+          (13,1,101,'busy-call','VOICE_WEBHOOK','BUSY','2026-12-17 10:00:01'),
+          (14,1,102,'failed-call','VOICE_WEBHOOK','ringing','2026-12-17 10:00:00'),
+          (14,1,102,'failed-call','VOICE_WEBHOOK','failed','2026-12-17 10:00:01'),
+          (15,1,102,'successful-call','VOICE_WEBHOOK','ringing','2026-12-17 10:00:00'),
+          (15,1,102,'successful-call','VOICE_WEBHOOK','answered','2026-12-17 10:00:01'),
+          (15,1,102,'successful-call','VOICE_WEBHOOK','completed','2026-12-17 10:00:02')
+      `);
+      async function expectOutcome(id, expected) {
+        const result = await open(1, {search:'SYN-' + id});
+        assert.equal(result.items.length, 1);
+        assert.equal(result.items[0].voice, expected);
+        assert.equal((await readIncidentDetail(conn, 1, id)).voice, expected);
+      }
+      await expectOutcome('12', 'Unanswered');
+      await expectOutcome('13', 'Busy');
+      await expectOutcome('14', 'Failed');
+      await expectOutcome('15', 'Completed');
+
+      await conn.query(`
+        INSERT INTO alert_events(incident_id,company_id,site_id,provider_call_uuid,event_type,status,created_at)
+        VALUES
+          (15,1,102,'second-recipient','VOICE_WEBHOOK','ringing','2026-12-17 10:00:03'),
+          (15,1,102,'second-recipient','VOICE_WEBHOOK','busy','2026-12-17 10:00:04'),
+          (15,1,102,'third-recipient','VOICE_WEBHOOK','ringing','2026-12-17 10:00:05'),
+          (15,1,102,NULL,'VOICE_CALL_FAILED','failed','2026-12-17 10:00:06')
+      `);
+      await expectOutcome('15', 'Completed · Busy · Failed · Ringing');
+      await conn.query(`
+        INSERT INTO alert_events(incident_id,company_id,site_id,provider_call_uuid,event_type,status,created_at)
+        VALUES (15,1,102,'third-recipient','VOICE_WEBHOOK','completed','2026-12-17 10:00:07')
+      `);
+      await expectOutcome('15', 'Completed · Busy · Failed');
+    });
     assert.equal((await history(1, {search:'HISTORY-30', limit:'1'})).items[0].id, '30');
     assert.equal((await readIncidentDetail(conn, 1, '30')).resolution.admin_notes, 'Synthetic record');
     assert.ok((await history(1)).total > 10);
