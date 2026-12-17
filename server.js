@@ -11,6 +11,7 @@ const { readOpenIncidentCounts } = require("./incident-attention-counts");
 const { createGuardOperationalService } = require("./operations/guard-operational");
 const { registerGuardOperationalRoutes } = require("./operations/guard-operational-routes");
 const { readWorkspaceIncident, PAGE_SIZE: guardReviewPageSize } = require("./operations/guard-workspace");
+const { effectiveCompany, parseIncidentPage, readOpenWorkspace, readIncidentHistory, readIncidentDetail } = require("./operations/live-incidents");
 const guardOperationalService = createGuardOperationalService({pool});
 const { createQuestionnaireRuntime } = require("./questionnaire/runtime");
 const { registerQuestionnaireRoutes } = require("./questionnaire/routes");
@@ -8460,7 +8461,9 @@ app.get("/incidents/live", requireAuth, async (req, res) => {
     ON s.id = i.site_id
 
   LEFT JOIN guards g
-    ON g.id = i.guard_ref
+    ON g.id = i.guard_ref AND EXISTS (
+      SELECT 1 FROM sites assignment WHERE assignment.id = g.site_id AND assignment.company_id = s.company_id
+    )
 
   WHERE (
     $1::boolean IS FALSE
@@ -8490,6 +8493,8 @@ app.get("/incidents/live", requireAuth, async (req, res) => {
 
 app.get("/incidents/site-monitoring", requireAuth, async (req, res) => {
   try {
+    const workspaceQuery = req.query.workspace === undefined ? null : parseIncidentPage(req.query);
+    if (workspaceQuery) effectiveCompany(req.auth.effective_company_id);
     const tenantBypass = false;
     await pool.query(
   `
@@ -8499,6 +8504,7 @@ app.get("/incidents/site-monitoring", requireAuth, async (req, res) => {
   FROM sites s
   WHERE s.id = i.site_id
     AND i.status = 'active'
+    AND (i.company_id = s.company_id OR i.company_id IS NULL)
     AND i.auto_reset_time IS NOT NULL
     AND i.auto_reset_time <= NOW()
     AND (
@@ -8512,6 +8518,15 @@ app.get("/incidents/site-monitoring", requireAuth, async (req, res) => {
     req.auth.effective_company_id,
   ]
 );
+
+    if (workspaceQuery) {
+      const companyId = req.auth.effective_company_id;
+      const workspace = await readOpenWorkspace(pool, companyId, workspaceQuery);
+      const focus = workspaceQuery.focus ? await readIncidentDetail(pool, companyId, workspaceQuery.focus) : null;
+      res.set("Cache-Control", "private, no-store, max-age=0");
+      return res.json({ status: "ok", open_incident_counts: workspace.counts,
+        workspace: { ...workspace, focus } });
+    }
 
     const result = await pool.query(
   `
@@ -8576,6 +8591,7 @@ END AS display_status
   SELECT *
   FROM incidents i
   WHERE i.site_id = s.id
+    AND (i.company_id = s.company_id OR i.company_id IS NULL)
     AND (
       (
         i.status = 'active'
@@ -8733,6 +8749,9 @@ aiStatus: row.incident_id
       ...(focusedIncident ? { focused_incident: focusedIncident } : {}),
     });
   } catch (err) {
+    if (err?.status === 400 || err?.status === 403) {
+      return res.status(err.status).json({status: "error", code: err.code});
+    }
     console.error("Site monitoring error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
 
     res.status(500).json({
@@ -8771,6 +8790,7 @@ app.get(
         INNER JOIN sites s
           ON s.id = i.site_id
         WHERE i.id = $1
+          AND (i.company_id = s.company_id OR i.company_id IS NULL)
           AND (
             $2::boolean IS FALSE
             AND s.company_id = $3
@@ -8870,6 +8890,7 @@ app.post(
          FROM incidents i
          JOIN sites s ON s.id = i.site_id
          WHERE i.id = $1 AND s.company_id = $2
+           AND (i.company_id = s.company_id OR i.company_id IS NULL)
          FOR UPDATE OF i FOR SHARE OF s`,
         [incidentId, req.auth.effective_company_id]
       );
@@ -8937,6 +8958,23 @@ app.post(
   }
 );
 
+app.get("/incidents/history", requireAuth, async (req, res) => {
+  try {
+    const query = parseIncidentPage(req.query, true);
+    const companyId = effectiveCompany(req.auth.effective_company_id);
+    const history = await readIncidentHistory(pool, companyId, query);
+    const focus = query.focus ? await readIncidentDetail(pool, companyId, query.focus) : null;
+    res.set("Cache-Control", "private, no-store, max-age=0");
+    return res.json({ status: "ok", history: { ...history, focus: focus?.status === "resolved" ? focus : null } });
+  } catch (error) {
+    if (error?.status === 400 || error?.status === 403) {
+      return res.status(error.status).json({status: "error", code: error.code});
+    }
+    console.error("INCIDENT_HISTORY_READ_FAILED");
+    return res.status(500).json({status: "error", code: "INCIDENT_HISTORY_UNAVAILABLE"});
+  }
+});
+
 app.get("/incidents/resolved", requireAuth, async (req, res) => {
   try {
     const tenantBypass = false;
@@ -8994,7 +9032,9 @@ app.get("/incidents/resolved", requireAuth, async (req, res) => {
         ON s.id = i.site_id
 
       LEFT JOIN guards g
-        ON g.id = i.guard_ref
+        ON g.id = i.guard_ref AND EXISTS (
+          SELECT 1 FROM sites assignment WHERE assignment.id = g.site_id AND assignment.company_id = s.company_id
+        )
 
       LEFT JOIN LATERAL (
         SELECT *
@@ -9005,6 +9045,7 @@ app.get("/incidents/resolved", requireAuth, async (req, res) => {
       ) ira ON true
 
       WHERE i.status = 'resolved'
+      AND (i.company_id = s.company_id OR i.company_id IS NULL)
       AND (
   $1::boolean IS FALSE
   AND s.company_id = $2
@@ -9152,13 +9193,17 @@ i.incident_accuracy,
 i.incident_battery_level,
 i.incident_address,
 i.incident_location_timestamp,
+        s.id AS site_id,
         s.name AS site_name,
         s.location AS site_location,
         COALESCE(g.full_name, g.username, 'Unknown guard') AS guard_name
       FROM incidents i
       LEFT JOIN sites s ON s.id = i.site_id
-      LEFT JOIN guards g ON g.id = i.guard_ref
+      LEFT JOIN guards g ON g.id = i.guard_ref AND EXISTS (
+        SELECT 1 FROM sites assignment WHERE assignment.id = g.site_id AND assignment.company_id = s.company_id
+      )
       WHERE i.id = $1
+        AND (i.company_id = s.company_id OR i.company_id IS NULL)
   AND (
     $2::boolean IS FALSE
     AND s.company_id = $3
@@ -9233,9 +9278,10 @@ i.incident_location_timestamp,
     created_at
   FROM alert_events
   WHERE incident_id = $1
+    AND (company_id = $2 OR (company_id IS NULL AND (site_id IS NULL OR site_id = $3)))
   ORDER BY created_at ASC, id ASC
   `,
-  [incidentId]
+  [incidentId, req.auth.effective_company_id, incident.site_id]
 );
 
     const guardResponses = guardResponsesResult.rows;

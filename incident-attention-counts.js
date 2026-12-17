@@ -10,6 +10,7 @@ async function readOpenIncidentCounts(pool, companyId) {
     FROM incidents i
     INNER JOIN sites s ON s.id = i.site_id
     WHERE s.company_id = $1
+      AND (i.company_id = s.company_id OR i.company_id IS NULL)
       AND s.status <> 'archived'
       AND i.status IN ('active', 'in_progress')
   `, [Number(companyId)]);

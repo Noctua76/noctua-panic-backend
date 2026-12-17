@@ -95,7 +95,7 @@ test('real PostgreSQL: association, atomic persistence, retries and report separ
   await pool.query(`
     CREATE TABLE companies (id integer PRIMARY KEY, timezone text);
     CREATE TABLE sites (id integer PRIMARY KEY, company_id integer, name text, location text, status text DEFAULT 'active');
-    CREATE TABLE guards (id integer PRIMARY KEY, full_name text, username text);
+    CREATE TABLE guards (id integer PRIMARY KEY, full_name text, username text, site_id integer);
     CREATE TABLE guard_sessions (id integer PRIMARY KEY, guard_id integer, site_id integer, login_time timestamp, logout_time timestamp, status text DEFAULT 'online');
     CREATE TABLE incidents (id bigserial PRIMARY KEY, incident_ref text, company_id integer, guard_ref bigint, site_id integer,
       status text, priority text, trigger_time timestamp, resolved_time timestamp, auto_reset_time timestamp, ai_summary text, needs_support boolean,
@@ -106,11 +106,11 @@ test('real PostgreSQL: association, atomic persistence, retries and report separ
     CREATE TABLE incident_resolution_actions (id bigserial PRIMARY KEY, incident_id bigint, supervisor_notified boolean, supervisor_name text, supervisor_notes text,
       guard_contacted boolean, guard_contacted_name text, guard_notes text, residence_contacted boolean,
       residence_contacted_name text, residence_notes text, admin_notes text, approved_by text, approved_at timestamp);
-    CREATE TABLE alert_events (id serial PRIMARY KEY, incident_id bigint, event_type text, source text, status text, sms_sent integer,
+    CREATE TABLE alert_events (id serial PRIMARY KEY, incident_id bigint, company_id integer, site_id integer, event_type text, source text, status text, sms_sent integer,
       sms_failed integer, voice_attempted integer, voice_status text, recipient_phone text, provider text, provider_call_uuid text, event_payload jsonb, created_at timestamp);
     INSERT INTO companies VALUES (1,'Europe/Athens'),(2,'Europe/Athens');
     INSERT INTO sites(id,company_id,name,location) VALUES (1,1,'Test Site','Athens'),(2,2,'Other Tenant','Other Site');
-    INSERT INTO guards VALUES (1,'Test Guard','test_guard'),(2,'Other Guard','other_guard');
+    INSERT INTO guards VALUES (1,'Test Guard','test_guard',1),(2,'Other Guard','other_guard',2);
     INSERT INTO guard_sessions (id,guard_id,site_id,login_time,logout_time) VALUES
       (253,1,1,(NOW() AT TIME ZONE 'Europe/Athens') - INTERVAL '1 hour',NULL),
       (254,1,1,(NOW() AT TIME ZONE 'Europe/Athens') + INTERVAL '1 hour',NULL);
