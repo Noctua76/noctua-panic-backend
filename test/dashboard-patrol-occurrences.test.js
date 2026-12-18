@@ -140,4 +140,16 @@ test("Patrols projections agree on occurrence identity, lifecycle and the site's
     assert.equal((await missed(range("2026-09-16T12:06:00Z", 2))).length, 0);
     assert.equal((await completed(range("2026-09-16T12:06:00Z", 2))).length, 0);
   });
+
+  await t.test("a company inactive interval suppresses all three occurrence types consistently", async () => {
+    await pool.query(`INSERT INTO company_inactive_intervals(id,company_id,started_at,ended_at)
+      VALUES(61,1,'2026-09-16 11:40Z','2026-09-16 11:50Z')`);
+    const now = "2026-09-16T12:06:00Z";
+    const [site] = await sites(now);
+    const args = range(now);
+    assert.ok(!site.upcoming_patrols.some(row => row.scheduled_at === "2026-09-16T11:45:00.000Z"));
+    assert.ok(!(await missed(args)).some(row => row.scheduled_at_utc === "2026-09-16T11:45:00.000Z"));
+    assert.ok(!(await completed(args)).some(row => row.scheduled_at_utc === "2026-09-16T11:45:00.000Z"));
+    assert.deepEqual((await random(args)).map(row => row.occurrence_id), ["32"]);
+  });
 });
