@@ -45,24 +45,73 @@ function dataSource(source) {
   return { label, url: name === "openaddresses" ? "https://openaddresses.io/" : null };
 }
 
-function formatLocation(result) {
-  if (!result) return UNAVAILABLE;
-  const formatted = text(result.formatted);
-  const { distance, result_type: resultType } = result;
-  const confidence = result.rank?.confidence;
-  const precise = confidence == null
-    ? distance <= MAX_UNSCORED_ADDRESS_DISTANCE_METERS
-    : Number.isFinite(confidence) && confidence >= MIN_ADDRESS_CONFIDENCE && confidence <= 1;
-  if (formatted && text(result.housenumber) &&
-      ["building", "amenity"].includes(resultType) &&
-      Number.isFinite(distance) && distance >= 0 && distance <= MAX_ADDRESS_DISTANCE_METERS &&
-      precise) {
-    return { kind: "address", label: formatted, source: dataSource(result.datasource) };
+function postalCode(result) {
+  return text(result.postcode).toUpperCase().replace(/\s+/g, "");
+}
+
+function isNear(result, limit) {
+  return Number.isFinite(result.distance) && result.distance >= 0 && result.distance <= limit;
+}
+
+function addressLabel(result) {
+  const street = text(result.street);
+  const number = text(result.housenumber);
+  const city = text(result.city || result.town || result.village);
+  const postcode = text(result.postcode);
+  if (!street || !number || !city || !postcode) return "";
+
+  if (result.country_code === "gr") {
+    const localPostcode = postalCode(result).replace(/^(\d{3})(\d{2})$/, "$1 $2");
+    return `${street} ${number}, ${localPostcode} ${city}`;
   }
-  const area = ["suburb", "neighbourhood", "quarter", "district", "borough",
+
+  const line1 = text(result.address_line1);
+  const line2 = text(result.address_line2);
+  const hasStreetNumber = line => line.includes(street) && line.split(/[^\p{L}\p{N}-]+/u).includes(number);
+  if (hasStreetNumber(line1) && line2) return `${line1}, ${line2}`;
+  if (hasStreetNumber(line2)) return line2;
+  return "";
+}
+
+function areaLabel(result, preferDistrict) {
+  const district = text(result.district);
+  const region = text(result.state);
+  // Japanese urban districts may include a numbered chōme. In an area-only
+  // result use the district name and prefecture, without the numbered block.
+  if (preferDistrict && result.country_code === "jp" && /\s+\d+$/.test(district) && region) {
+    const name = district.replace(/\s+\d+$/, "").replace(/[āīūēō]/g, vowel => vowel.normalize("NFD")[0]);
+    return `${name}, ${region}`;
+  }
+  return ["suburb", "neighbourhood", "quarter", "district", "borough",
     "municipality", "city", "town", "village", "hamlet", "locality"]
     .map(key => text(result[key])).find(Boolean);
-  return area ? { kind: "area", label: area, source: dataSource(result.datasource) } : UNAVAILABLE;
+}
+
+function formatLocation(results) {
+  const [result, ...alternatives] = results.filter(candidate => candidate && typeof candidate === "object");
+  if (!result) return UNAVAILABLE;
+  const postcode = postalCode(result);
+  const nearby = alternatives.filter(candidate =>
+    candidate.country_code === result.country_code && isNear(candidate, MAX_UNSCORED_ADDRESS_DISTANCE_METERS));
+  const conflict = postcode && nearby.find(candidate =>
+    postalCode(candidate) && postalCode(candidate) !== postcode &&
+    candidate.datasource?.sourcename !== result.datasource?.sourcename);
+  const confidence = result.rank?.confidence;
+  const precise = confidence == null
+    ? isNear(result, MAX_UNSCORED_ADDRESS_DISTANCE_METERS) && nearby.some(candidate =>
+      text(candidate.street) === text(result.street) &&
+      text(candidate.housenumber) === text(result.housenumber) &&
+      postalCode(candidate) === postcode)
+    : Number.isFinite(confidence) && confidence >= MIN_ADDRESS_CONFIDENCE && confidence <= 1;
+  if (!conflict && precise && isNear(result, MAX_ADDRESS_DISTANCE_METERS) &&
+      ["building", "amenity"].includes(result.result_type)) {
+    const label = addressLabel(result);
+    if (label) return { kind: "address", label, source: dataSource(result.datasource) };
+  }
+
+  const localResult = conflict && areaLabel(conflict, true) ? conflict : result;
+  const label = areaLabel(localResult, localResult !== result);
+  return label ? { kind: "area", label, source: dataSource(localResult.datasource) } : UNAVAILABLE;
 }
 
 function createPatrolScanLocation({ pool, enabled = false, apiKey, fetchImpl = globalThis.fetch, now = Date.now }) {
@@ -82,12 +131,13 @@ function createPatrolScanLocation({ pool, enabled = false, apiKey, fetchImpl = g
     cache.delete(cacheKey);
     if (pending.has(cacheKey)) return pending.get(cacheKey);
 
-    async function requestLocation() {
+    async function reverseLookup(language) {
       try {
         const url = new URL(GEOAPIFY_REVERSE_URL);
         url.search = new URLSearchParams({
-          lat, lon, format: "json", limit: "1", apiKey: key,
+          lat, lon, format: "json", limit: "5", apiKey: key,
         });
+        if (language) url.searchParams.set("lang", language);
         const response = await fetchImpl(url, {
           headers: {
             Accept: "application/json",
@@ -95,16 +145,25 @@ function createPatrolScanLocation({ pool, enabled = false, apiKey, fetchImpl = g
           },
           redirect: "error", signal: AbortSignal.timeout(8000),
         });
-        if (!response.ok) return UNAVAILABLE;
+        if (!response.ok) return null;
         const data = await response.json();
-        if (!Array.isArray(data?.results)) return UNAVAILABLE;
-        const location = formatLocation(data.results[0]);
-        if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value);
-        cache.set(cacheKey, { location, expires: now() + (location.label ? CACHE_MS : NEGATIVE_CACHE_MS) });
-        return location;
+        return Array.isArray(data?.results) ? data.results : null;
       } catch {
-        return UNAVAILABLE;
+        return null;
       }
+    }
+
+    async function requestLocation() {
+      const results = await reverseLookup();
+      if (!results) return UNAVAILABLE;
+      let location = formatLocation(results);
+      if (results[0]?.country_code === "gr" && location.kind === "address") {
+        const localized = formatLocation(await reverseLookup("el") ?? []);
+        if (localized.kind === "address") location = localized;
+      }
+      if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value);
+      cache.set(cacheKey, { location, expires: now() + (location.label ? CACHE_MS : NEGATIVE_CACHE_MS) });
+      return location;
     }
 
     const request = requestLocation().finally(() => pending.delete(cacheKey));

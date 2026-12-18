@@ -11,8 +11,9 @@ const osm = { sourcename: "openstreetmap", attribution: "© OpenStreetMap contri
   url: "https://www.openstreetmap.org/copyright" };
 const osmCredit = { label: osm.attribution, url: osm.url };
 const building = {
-  formatted: "12 Synthetic Avenue, Synthetic City 123 45, Synthetic Country",
-  street: "Synthetic Avenue", housenumber: "12", city: "Synthetic City",
+  formatted: "Synthetic landmark, 12 Synthetic Avenue, Synthetic City 123 45, Synthetic Country",
+  address_line1: "Synthetic landmark", address_line2: "12 Synthetic Avenue, Synthetic City 123 45, Synthetic Country",
+  street: "Synthetic Avenue", housenumber: "12", city: "Synthetic City", postcode: "123 45",
   result_type: "building", distance: 18, rank: { confidence: 0.96 }, datasource: osm,
 };
 const unavailable = { kind: "unavailable", label: null };
@@ -33,7 +34,8 @@ async function fixture(t, { enabled = true, apiKey = testKey, results = [], stat
   const fetchImpl = async (url, options) => {
     requests.push({ url, options });
     if (fetchError) throw Error(`Synthetic provider failure with ${url}`);
-    return Response.json(status === 200 ? { results } : { error: testKey }, { status });
+    const matches = typeof results === "function" ? results(url.searchParams.get("lang")) : results;
+    return Response.json(status === 200 ? { results: matches } : { error: testKey }, { status });
   };
   const service = createPatrolScanLocation({ pool, enabled, apiKey, fetchImpl, now });
   const app = express();
@@ -58,13 +60,13 @@ async function fixture(t, { enabled = true, apiKey = testKey, results = [], stat
   return { read, reads, requests, enabled: service.enabled };
 }
 
-test("scan location sends the authorized scan's exact GPS to Geoapify EU and displays its formatted address", async (t) => {
+test("scan location sends the authorized scan's exact GPS to Geoapify EU and displays the postal address without the landmark name", async (t) => {
   const { read, requests, reads } = await fixture(t, { results: [building] });
   const response = await read("/8/scans/10/location?lat=38&lon=24");
   assert.equal(response.status, 200);
   assert.match(response.headers.get("cache-control"), /no-store/);
   assert.deepEqual(await response.json(), {
-    status: "ok", location: { kind: "address", label: building.formatted, source: osmCredit },
+    status: "ok", location: { kind: "address", label: building.address_line2, source: osmCredit },
   });
   assert.deepEqual(reads, [[10, 8, 2]]);
   assert.equal(requests.length, 1);
@@ -74,29 +76,47 @@ test("scan location sends the authorized scan's exact GPS to Geoapify EU and dis
   assert.equal(requests[0].url.searchParams.get("lon"), "23.50001");
   assert.equal(requests[0].url.searchParams.get("apiKey"), testKey);
   assert.equal(requests[0].url.searchParams.get("format"), "json");
+  assert.equal(requests[0].url.searchParams.get("limit"), "5");
   assert.deepEqual([...requests[0].url.searchParams.keys()].sort(), ["apiKey", "format", "lat", "limit", "lon"]);
   assert.equal(requests[0].options.redirect, "error");
 });
 
-test("the formatted address is preserved when a country's address does not have a street name", async (t) => {
-  const formatted = "東京都港区芝公園4丁目2番8号、日本";
-  const { read } = await fixture(t, { results: [{ ...building, formatted, street: undefined, housenumber: "4-2-8" }] });
-  assert.deepEqual((await (await read()).json()).location, { kind: "address", label: formatted, source: osmCredit });
+test("an eligible Greek address uses the local postal label and omits the point of interest", async (t) => {
+  const { read, requests } = await fixture(t, { results: language => [{
+    ...building, country_code: "gr", street: "Συνθετική Οδός", postcode: "12345",
+    city: language === "el" ? "Συνθετική Πόλη" : "Synthetic City",
+  }] });
+  assert.deepEqual((await (await read()).json()).location, {
+    kind: "address", label: "Συνθετική Οδός 12, 123 45 Συνθετική Πόλη", source: osmCredit,
+  });
+  assert.deepEqual(requests.map(request => request.url.searchParams.get("lang")), [null, "el"]);
 });
 
-test("Geoapify reverse results without a confidence score can use a numbered address within 25 meters", async (t) => {
+test("an unscored address within 25 meters needs corroborating street, house number and postcode", async (t) => {
   const datasource = { sourcename: "openaddresses", attribution: "© OpenAddresses contributors" };
   const result = { ...building, rank: { popularity: 6.9 }, datasource };
-  const { read: readClose } = await fixture(t, { results: [{ ...result, distance: 25 }] });
+  const { read: readUncorroborated } = await fixture(t, { results: [result] });
+  assert.equal((await (await readUncorroborated()).json()).location.kind, "area");
+  const { read: readClose } = await fixture(t, { results: [{ ...result, distance: 25 }, building] });
   assert.deepEqual((await (await readClose()).json()).location, {
-    kind: "address", label: building.formatted, source: { label: datasource.attribution, url: "https://openaddresses.io/" },
+    kind: "address", label: building.address_line2, source: { label: datasource.attribution, url: "https://openaddresses.io/" },
   });
-  const { read: readFar } = await fixture(t, { results: [{ ...result, distance: 26 }] });
+  const { read: readFar } = await fixture(t, { results: [{ ...result, distance: 26 }, building] });
   assert.equal((await (await readFar()).json()).location.kind, "area");
 });
 
+test("nearby sources with conflicting postcodes produce an area without a postal code or distance", async (t) => {
+  const { read } = await fixture(t, { results: [
+    { ...building, country_code: "jp", rank: { popularity: 6.9 }, datasource: { sourcename: "openaddresses" } },
+    { country_code: "jp", distance: 12, postcode: "678-9000", district: "Testōen 3", city: "Ward", state: "Synthetic Prefecture", datasource: osm },
+  ] });
+  assert.deepEqual((await (await read()).json()).location, {
+    kind: "area", label: "Testoen, Synthetic Prefecture", source: osmCredit,
+  });
+});
+
 test("incomplete, distant, low-confidence or street-level results fall back to an area", async (t) => {
-  for (const change of [{ housenumber: "" }, { distance: 76 }, { distance: null },
+  for (const change of [{ housenumber: "" }, { street: "" }, { postcode: "" }, { distance: 76 }, { distance: null },
     { rank: { confidence: 0.79 } }, { result_type: "street" }]) {
     const { read } = await fixture(t, { results: [{ ...building, ...change, municipality: "Synthetic Municipality" }] });
     assert.deepEqual((await (await read()).json()).location,
