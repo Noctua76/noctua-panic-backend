@@ -1,12 +1,15 @@
+const shiftClock=require("../operations/guard-shift-clock");
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const {Pool}=require('pg');
 const {readOpenIncidentCounts}=require('../incident-attention-counts');
+const {PATROL_SITES_SQL}=require('../patrol/dashboard-occurrences');
+const {attachCorrectionsToRows}=require('../patrol/corrections');
 const {createGuardOperationalService}=require('../operations/guard-operational');
 const {enforceOperationalSiteAccess,operationalExclusions}=require('../operations/site-lifecycle-policy');
 const root=path.join(__dirname,'..'),url=process.env.TEST_DATABASE_URL;
 const source=fs.readFileSync(path.join(root,'server.js'),'utf8').replace(/\r\n/g,'\n');
 function route(pathname){const starts=[...source.matchAll(/\napp\.(get|post|put|delete)\(/g)];const m=starts.find(m=>new RegExp('^\\napp\\.\\w+\\(\\s*["\']'+pathname.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'["\']').test(source.slice(m.index)));assert.ok(m,pathname);const next=starts.find(n=>n.index>m.index);return source.slice(m.index,next?.index||source.length);}
-function handler(pathname,pool,extra={}){let fn;vm.runInNewContext(route(pathname),{app:{get:(_p,...f)=>fn=f.at(-1),post:(_p,...f)=>fn=f.at(-1)},requireAuth:()=>{},pool,console,process:{env:{}},getCompanyTimezone:async()=>'Europe/Athens',formatReportTime:value=>value,readOpenIncidentCounts,operationalExclusions,guardOperationalService:{current:async()=>({status:'ready',guards:[]})},ensureAlertEventsTable:async()=>{},INCIDENT_RESOLVED_RECENT_HOURS:2,patrolScanLocation:{enabled:false},...extra});return fn;}
+function handler(pathname,pool,extra={}){let fn;vm.runInNewContext(route(pathname),{app:{get:(_p,...f)=>fn=f.at(-1),post:(_p,...f)=>fn=f.at(-1)},requireAuth:()=>{},pool,console,process:{env:{}},getCompanyTimezone:async()=>'Europe/Athens',formatReportTime:value=>value,readOpenIncidentCounts,operationalExclusions,guardOperationalService:{current:async()=>({status:'ready',guards:[]})},ensureAlertEventsTable:async()=>{},INCIDENT_RESOLVED_RECENT_HOURS:2,patrolScanLocation:{enabled:false},PATROL_SITES_SQL,attachCorrectionsToRows,...shiftClock,...extra});return fn;}
 const response=()=>({statusCode:200,status(n){this.statusCode=n;return this;},json(body){this.body=body;return this;}});
 test('archived sites: production-schema lifecycle, live readers, write races and immutable history',{skip:!url,timeout:120000},async t=>{
  assert.ok(['127.0.0.1','localhost'].includes(new URL(url).hostname));const admin=new Pool({connectionString:url}),name='archive_'+process.pid+'_'+Date.now();await admin.query('CREATE DATABASE '+name+' TEMPLATE template0');const u=new URL(url);u.pathname='/'+name;const pool=new Pool({connectionString:u.toString(),max:8}),q=async(s,a=[])=>(await pool.query(s,a)).rows;
@@ -47,7 +50,7 @@ test('archived sites: production-schema lifecycle, live readers, write races and
    if(endpoint==='/dashboard/metrics')assert.equal(res.body.guardsOnDuty,0);
   }
   const pushStart=source.indexOf('async function sendPushNotificationToGuard'),pushEnd=source.indexOf('async function sendPatrolReminderPushIfNeeded',pushStart);let providerCalls=0;
-  const ctx={pool,console,webpush:{sendNotification:async()=>{providerCalls++;}},systemStatusService:{recordTenantPush:async()=>{}}};vm.runInNewContext(source.slice(pushStart,pushEnd)+'\nthis.send=sendPushNotificationToGuard',ctx);
+  const ctx={pool,console,...shiftClock,webpush:{sendNotification:async()=>{providerCalls++;}},systemStatusService:{recordTenantPush:async()=>{}}};vm.runInNewContext(source.slice(pushStart,pushEnd)+'\nthis.send=sendPushNotificationToGuard',ctx);
   assert.equal((await ctx.send({guardId:1,sessionId:1,siteId:1,payload:{title:'Synthetic only'}})).status,'no_subscriptions');assert.equal(providerCalls,0);
   await q('UPDATE guards SET site_id=1 WHERE id=1');
   assert.deepEqual(await readOpenIncidentCounts(pool,1),{active:2,in_progress:1});
@@ -120,7 +123,7 @@ test('archived sites: production-schema lifecycle, live readers, write races and
   const res=response();await login({body:{username:'synthetic.guard.3',password:'SYNTHETIC',site_id:1,company_id:2}},res);assert.equal(res.statusCode,403);assert.equal(res.body.code,'SITE_ARCHIVED');
   const inactive=response();await login({body:{username:'synthetic.guard.2',password:'SYNTHETIC'}},inactive);assert.equal(inactive.body.code,'SITE_INACTIVE');
   await q("UPDATE guard_sessions SET session_token='synthetic-archive-session' WHERE id=3");
-  const start=source.indexOf('async function requireGuardAuth('),end=source.indexOf('// AUTH CONTEXT TEST',start),ctx={pool,console,archivedSiteResponse};
+  const start=source.indexOf('async function requireGuardAuth('),end=source.indexOf('// AUTH CONTEXT TEST',start),ctx={pool,console,archivedSiteResponse,...shiftClock};
   vm.runInNewContext(source.slice(start,end)+'\nthis.authenticate=requireGuardAuth',ctx);const denied=response();let continued=false;await ctx.authenticate({headers:{authorization:'Bearer synthetic-archive-session'},path:'/alert'},denied,()=>continued=true);assert.equal(denied.body.code,'SITE_ARCHIVED');assert.equal(continued,false);
  });
  await t.test('database write guard rejects new archived sessions, alerts, reports, patrols and schedules without touching history',async()=>{

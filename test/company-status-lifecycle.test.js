@@ -167,6 +167,7 @@ test("reactivation closes the canonical inactive interval without restoring sess
 });
 
 test("guard board and histories suppress inactive recurring, manual and random patrols", () => {
+  const { MISSED_PATROLS_SQL, RANDOM_PATROLS_SQL } = require("../patrol/dashboard-occurrences");
   const root = path.join(__dirname, "..");
   const server = fs.readFileSync(path.join(root, "server.js"), "utf8");
   const corrections = fs.readFileSync(path.join(root, "patrol/corrections.js"), "utf8");
@@ -176,15 +177,19 @@ test("guard board and histories suppress inactive recurring, manual and random p
     server.indexOf('"/guard/patrols/board"'),
     server.indexOf("// ==========================\n// Push Notifications")
   );
-  assert.match(board, /GREATEST\([\s\S]*scheduled_shift_start[\s\S]*MAX\(ended_at AT TIME ZONE/);
-  assert.equal((board.match(/is_company_operational_at/g) || []).length >= 4, true);
+  assert.match(board, /GREATEST\(CASE WHEN shift_end_at > shift_start_at THEN shift_start_at[\s\S]*SELECT resumed_at FROM latest_reactivation/);
+  assert.match(board, /WHERE timing.scheduled_instant >= ow.starts_at AND timing.scheduled_instant < ow.ends_at\s+[ \t]*AND is_company_operational_at\(\$7::int, pi.scheduled_at, pi.source_zone\)/);
+  assert.match(board, /WHERE pl.guard_id = \$1 AND pl.site_id = \$2\s+[ \t]*AND is_company_operational_at/);
 
   const missed = server.slice(
     server.indexOf('app.get("/patrols/missed-history"'),
     server.indexOf('"/patrols/manual-history"')
   );
-  assert.equal((missed.match(/is_company_operational_at/g) || []).length, 3);
+  assert.match(missed, /pool\.query\(MISSED_PATROLS_SQL/);
+  assert.match(MISSED_PATROLS_SQL, /UNION ALL[\s\S]*'manual'[\s\S]*UNION ALL[\s\S]*'random'/);
+  assert.match(MISSED_PATROLS_SQL, /FROM patrol_candidates p[\s\S]*AND is_company_operational_at\(b.company_id, p.scheduled_local, p.source_zone\)/);
   assert.equal((corrections.match(/is_company_operational_at/g) || []).length >= 7, true);
   assert.match(randomPatrols, /company_inactive_intervals/);
-  assert.match(randomPatrols, /is_company_operational_at\([\s\S]*rpo\.scheduled_at/);
+  assert.match(randomPatrols, /pool\.query\(RANDOM_PATROLS_SQL/);
+  assert.match(RANDOM_PATROLS_SQL, /rpo\.scheduled_at AS scheduled_local[\s\S]*is_company_operational_at\(b.company_id, p.scheduled_local, p.source_zone\)/);
 });

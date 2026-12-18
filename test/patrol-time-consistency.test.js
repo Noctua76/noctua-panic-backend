@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const { PATROL_MISSED_STATS_SQL } = require("../patrol/system-status-missed");
+const { PATROL_SITES_SQL, RANDOM_PATROLS_SQL, MISSED_PATROLS_SQL } = require("../patrol/dashboard-occurrences");
 
 const serverSource = fs.readFileSync(path.join(__dirname, "../server.js"), "utf8");
 const systemStatusSource = fs.readFileSync(
@@ -40,19 +41,13 @@ test("patrol site API converts local company wall time to an unambiguous UTC ins
     '"/patrols/sites/:siteId/details"'
   );
 
-  assert.match(
-    route,
-    /\(u\.scheduled_at AT TIME ZONE u\.timezone\) AT TIME ZONE 'UTC'/
-  );
-  assert.match(
-    route,
-    /\(sn\.next_patrol AT TIME ZONE sn\.next_timezone\) AT TIME ZONE 'UTC'/
-  );
-  assert.match(route, /YYYY-MM-DD"T"HH24:MI:SS\.MS"Z"/);
-  assert.doesNotMatch(
-    route,
-    /to_char\(\s*u\.scheduled_at\s*,\s*'YYYY-MM-DD"T"HH24:MI:SS\.MS'/
-  );
+  assert.match(route, /pool\.query\(PATROL_SITES_SQL/);
+  for (const sql of [PATROL_SITES_SQL, RANDOM_PATROLS_SQL, MISSED_PATROLS_SQL]) {
+    assert.match(sql, /p\.scheduled_local AT TIME ZONE p\.source_zone AS scheduled_instant/);
+    assert.match(sql, /to_char\(\(w\.scheduled_instant\) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS\.MS"Z"'\) AS scheduled_at_utc/);
+  }
+  assert.match(PATROL_SITES_SQL, /n\.scheduled_at_utc AS next_patrol/);
+  assert.match(PATROL_SITES_SQL, /'scheduled_at', o\.scheduled_at_utc/);
 });
 
 test("the same UTC patrol instant renders as the same Athens time in different browser zones", () => {

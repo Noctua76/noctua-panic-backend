@@ -167,7 +167,7 @@ test("router owns identity from authenticated guard and enforces active shift en
   const source = fs.readFileSync(path.join(__dirname, "../reports/shift-reports.js"), "utf8");
   assert.match(source, /const guard = req\.guard/);
   assert.doesNotMatch(source, /req\.body\.(company_id|site_id|guard_id|session_id)/);
-  assert.match(source, /gs\.scheduled_shift_end > \(NOW\(\) AT TIME ZONE/);
+  assert.match(source, /\$\{shiftInstant\("gs", "end"\)\} > NOW\(\)/);
 });
 
 test("storage rollback and short-lived tenant-checked signed URLs are present", () => {

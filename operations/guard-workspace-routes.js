@@ -1,5 +1,5 @@
 const {readOnly, connectBounded} = require('./guard-operational');
-const {OWNERS_SQL} = require('./guard-operational-discovery');
+const {ASSIGNMENT_CANDIDATES_SQL} = require('./guard-operational-discovery');
 const {workspaceError, queuePage, readWorkspaceIncident, reviewDetails, writeReview, reviewGroups, ASSIGNMENT_REASON, PAGE_SIZE} = require('./guard-workspace');
 const {withOperationalExport, secureRenderer, escape, MAX_RECORDS, MAX_ACTIONS, MAX_HTML_BYTES} = require('../reports/guard-operational-report');
 const {pdfShell,sendPdf} = require('../reports/shift-reports');
@@ -58,8 +58,8 @@ async function assignmentDetails(client, company, site, day, limit, offset = 0, 
     const candidateLimit = actionLimit===limit?20:MAX_ACTIONS;
     // Use the same eligibility window as assessment. A reassessment may still be pending.
     const candidates = await client.query(`SELECT p.occurrence_id,gs.session_id,gs.guard_id,g.full_name
-      FROM jsonb_to_recordset($3::jsonb) p(occurrence_id bigint,local_at text)
-      CROSS JOIN LATERAL (${OWNERS_SQL.replace('$3::timestamp','p.local_at::timestamp').replace('LIMIT 2','ORDER BY gs.id LIMIT $4')}) gs
+      FROM jsonb_to_recordset($3::jsonb) p(occurrence_id bigint,scheduled_at timestamptz)
+      CROSS JOIN LATERAL (${ASSIGNMENT_CANDIDATES_SQL}) gs
       JOIN guards g ON g.id=gs.guard_id ORDER BY p.occurrence_id,gs.session_id LIMIT $5`,
       [company,site,JSON.stringify(items.filter(row=>row.active)),candidateLimit+1,MAX_ACTIONS+1]);
     if (actionLimit!==limit&&candidates.rows.length>MAX_ACTIONS)throw workspaceError(413,'WORKSPACE_PDF_LIMIT');

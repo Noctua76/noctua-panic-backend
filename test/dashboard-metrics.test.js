@@ -22,6 +22,7 @@ async function metrics({ counts = [0, 0, 0], duration, failed = [], companyId = 
       handler = fn;
     } },
     requireAuth,
+    ...require("../operations/guard-shift-clock"),
     pool: { async query(_sql, params) {
       assert.deepEqual(Array.from(params), [false, companyId]);
       const index = query++;

@@ -5,6 +5,15 @@ const {
   generatePartialDayMinuteOffsets,
 } = require("./lifecycle");
 
+const { RANDOM_PATROLS_SQL, PATROL_STATUS_LABELS, PATROL_TYPE_LABELS } = require("./dashboard-occurrences");
+
+function formatPatrolTime(value, timezone) {
+  return value ? new Date(value).toLocaleString("el-GR", {
+    timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+  }) : "-";
+}
+
 function escapeHtml(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -176,71 +185,32 @@ function createRandomPatrolRouter({ pool, requireAuth, requirePermission, requir
   async function loadSchedule(req, siteId, localDate) {
     const site = await getAuthorizedSite(pool, req.auth, siteId);
     if (!site) return null;
-    const daysResult = await pool.query(
+    const { rows: occurrences } = await pool.query(RANDOM_PATROLS_SQL, [
+      site.company_id, site.id, null, localDate, localDate, null,
+    ]);
+    const countsByDay = new Map();
+    for (const occurrence of occurrences) {
+      countsByDay.set(occurrence.day_id, (countsByDay.get(occurrence.day_id) || 0) + 1);
+    }
+    const { rows: days } = await pool.query(
       `
-      SELECT
-        rpd.id AS day_id,
-        rpd.local_date,
-        rpd.generated_at,
-        rpd.configured_count,
-        rpd.generation_type,
-        rpd.timezone,
-        rpd.patrol_point_id,
-        pp.point_name,
-        COUNT(rpo.id)::int AS generated_count
+      SELECT rpd.id AS day_id, $3::date::text AS local_date,
+        rpd.generated_at, rpd.configured_count, rpd.generation_type, rpd.timezone,
+        rpd.patrol_point_id, pp.point_name
       FROM random_patrol_days rpd
-      INNER JOIN patrol_points pp
-        ON pp.id = rpd.patrol_point_id AND pp.site_id = rpd.site_id
-      LEFT JOIN random_patrol_occurrences rpo
-        ON rpo.random_patrol_day_id = rpd.id
-      WHERE rpd.company_id = $1
-        AND rpd.site_id = $2
-        AND rpd.local_date = $3::date
-      GROUP BY rpd.id, pp.point_name
+      INNER JOIN patrol_points pp ON pp.id = rpd.patrol_point_id AND pp.site_id = rpd.site_id
+      WHERE rpd.company_id = $1 AND rpd.site_id = $2
+        AND (rpd.id = ANY($4::bigint[]) OR (
+          rpd.local_date = $3::date AND rpd.timezone = $5
+          AND NOT EXISTS (
+            SELECT 1 FROM random_patrol_occurrences rpo WHERE rpo.random_patrol_day_id = rpd.id
+          )
+        ))
       ORDER BY pp.point_name ASC, rpd.patrol_point_id ASC
       `,
-      [site.company_id, siteId, localDate]
+      [site.company_id, site.id, localDate, [...countsByDay.keys()], site.timezone]
     );
-    const result = await pool.query(
-      `
-      SELECT
-        rpd.id AS day_id,
-        rpo.id AS occurrence_id,
-        rpd.local_date,
-        rpo.patrol_point_id,
-        pp.point_name,
-        rpo.sequence_number,
-        to_char(rpo.scheduled_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scheduled_at,
-        pl.patrol_time AS completed_at,
-        pl.delay_minutes,
-        pl.completion_status,
-        g.full_name AS guard_name,
-        CASE
-          WHEN pl.id IS NOT NULL THEN COALESCE(pl.completion_status, 'completed')
-          WHEN (NOW() AT TIME ZONE rpd.timezone) >= rpo.scheduled_at + INTERVAL '2 hours' THEN 'missed'
-          WHEN (NOW() AT TIME ZONE rpd.timezone) >= rpo.scheduled_at - INTERVAL '5 minutes' THEN 'active'
-          ELSE 'scheduled'
-        END AS status
-      FROM random_patrol_days rpd
-      INNER JOIN random_patrol_occurrences rpo
-        ON rpo.random_patrol_day_id = rpd.id
-      INNER JOIN patrol_points pp
-        ON pp.id = rpo.patrol_point_id AND pp.site_id = rpo.site_id
-      LEFT JOIN patrol_logs pl ON pl.random_occurrence_id = rpo.id
-      LEFT JOIN guards g ON g.id = pl.guard_id
-      WHERE rpd.company_id = $1
-        AND rpd.site_id = $2
-        AND rpd.local_date = $3::date
-        AND is_company_operational_at(
-          rpo.company_id,
-          rpo.scheduled_at,
-          rpd.timezone
-        )
-      ORDER BY pp.point_name ASC, rpo.scheduled_at ASC
-      `,
-      [site.company_id, siteId, localDate]
-    );
-    const days = daysResult.rows;
+    for (const day of days) day.generated_count = countsByDay.get(day.day_id) || 0;
     return {
       site,
       days,
@@ -249,7 +219,7 @@ function createRandomPatrolRouter({ pool, requireAuth, requirePermission, requir
       schedule_type: days.some((day) => day.generation_type === "partial_first_day")
         ? "partial_first_day"
         : days.length > 0 ? "full_day" : null,
-      occurrences: result.rows,
+      occurrences,
     };
   }
 
@@ -452,11 +422,13 @@ function createRandomPatrolRouter({ pool, requireAuth, requirePermission, requir
       const schedule = await loadSchedule(req, siteId, date);
       if (!schedule) return res.status(404).json({ status: "error", message: "Site not found" });
       const rows = schedule.occurrences.map((item) => `
-        <tr><td>${escapeHtml(item.point_name)}</td><td>${escapeHtml(item.scheduled_at)}</td>
-        <td>${escapeHtml(item.status)}</td><td>${escapeHtml(item.completed_at || "-")}</td>
+        <tr><td>${escapeHtml(item.point_name)}</td><td>${escapeHtml(PATROL_TYPE_LABELS[item.schedule_type] || "-")}</td>
+        <td>${escapeHtml(formatPatrolTime(item.scheduled_at_utc, item.timezone))}</td>
+        <td>${escapeHtml(PATROL_STATUS_LABELS[item.status] || "-")}</td>
+        <td>${escapeHtml(formatPatrolTime(item.completed_at, item.timezone))}</td>
         <td>${escapeHtml(item.delay_minutes ?? "-")}</td><td>${escapeHtml(item.guard_name || "-")}</td></tr>
       `).join("");
-      const generatedAt = schedule.days[0]?.generated_at || "-";
+      const generatedAt = formatPatrolTime(schedule.days[0]?.generated_at, schedule.site.timezone);
       const daySummaryRows = schedule.days.map((day) => `
         <tr><td>${escapeHtml(day.point_name)}</td><td>${escapeHtml(day.configured_count)}</td>
         <td>${escapeHtml(day.generated_count)}</td><td>${day.generation_type === "partial_first_day" ? "Partial first day" : "Full day"}</td></tr>
@@ -474,8 +446,8 @@ function createRandomPatrolRouter({ pool, requireAuth, requirePermission, requir
         <strong>Schedule type:</strong> ${schedule.schedule_type === "partial_first_day" ? "Partial first day" : "Full day"}</p>
         <table><thead><tr><th>Patrol Point</th><th>Configured / day</th><th>Generated</th><th>Schedule type</th></tr></thead>
         <tbody>${daySummaryRows || '<tr><td colspan="4">No generated schedule.</td></tr>'}</tbody></table>
-        <table><thead><tr><th>Patrol Point</th><th>Scheduled</th><th>Status</th><th>Completed</th><th>Delay</th><th>Guard</th></tr></thead>
-        <tbody>${rows || '<tr><td colspan="6">No generated Random Patrols.</td></tr>'}</tbody></table></body></html>`;
+        <table><thead><tr><th>Patrol Point</th><th>Type</th><th>Scheduled</th><th>Status</th><th>Completed</th><th>Delay</th><th>Guard</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="7">No generated Random Patrols.</td></tr>'}</tbody></table></body></html>`;
       browser = await puppeteer.launch({ headless: "new", args: ["--no-sandbox", "--disable-setuid-sandbox"] });
       const page = await browser.newPage();
       await page.setContent(html, { waitUntil: "networkidle0" });

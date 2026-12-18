@@ -43,6 +43,7 @@ const {
   generateRandomPatrolsForCurrentLocalDay,
 } = require("./patrol/random-patrols");
 const { PATROL_TIMING } = require("./patrol/lifecycle");
+const { PATROL_SITES_SQL, MISSED_PATROLS_SQL, COMPLETED_PATROLS_SQL, PATROL_TYPE_LABELS } = require("./patrol/dashboard-occurrences");
 const { createPatrolScanLocation } = require("./patrol/scan-location");
 const patrolScanLocation = createPatrolScanLocation({
   pool,
@@ -80,6 +81,14 @@ const {
 // ================================
 // TIMEZONE HELPERS
 // ================================
+
+const { shiftInstant, shiftAccessExpiry, shiftAccessOpen, selectShiftAtCheckIn } =
+  require("./operations/guard-shift-clock");
+const { shiftHistorySql, isShiftHistoryDay } = require("./operations/guard-shift-history");
+const { recurringSlots } = require("./patrol/recurring-slots");
+const { scanOpensAt, scanClosesAt, occurrenceStatus, matchesPatrolCompletion } =
+  require("./patrol/occurrence-window");
+const { scanOccurrenceId, parseScanOccurrence } = require("./patrol/scan-occurrence");
 
 async function getCompanyTimezone(companyId) {
   const result = await pool.query(
@@ -2530,6 +2539,9 @@ async function requireGuardAuth(req, res, next) {
     gs.scheduled_shift_start,
     gs.scheduled_shift_end,
     gs.scheduled_shift_label,
+    ${shiftInstant("gs", "start")} AS shift_start_at,
+    ${shiftInstant("gs", "end")} AS shift_end_at,
+    ${shiftAccessExpiry("gs")} AS shift_access_expires_at,
     g.full_name,
 g.role,
 g.access_mode,
@@ -2551,9 +2563,7 @@ c.status AS company_status
     AND COALESCE(g.must_change_password, FALSE) = FALSE
     AND (
       g.access_mode <> 'standard'
-      OR gs.scheduled_shift_end IS NULL
-      OR gs.scheduled_shift_end + INTERVAL '15 minutes'
-         > (NOW() AT TIME ZONE 'Europe/Athens')
+      OR ${shiftAccessOpen("gs")}
     )
   LIMIT 1
   `,
@@ -3515,7 +3525,6 @@ function pad2(value) {
   return String(value).padStart(2, "0");
 }
 
-const { SHIFT_LOGIN_GRACE_MINUTES } = require('./operations/guard-shift-punctuality');
 
 function parseTimeToMinutes(value) {
   if (!value || !value.includes(":")) return null;
@@ -3573,117 +3582,6 @@ function getAthensDateParts(date = new Date()) {
     hour: get("hour"),
     minute: get("minute"),
   };
-}
-
-function getScheduledShiftFromRules(shiftRules, date = new Date()) {
-  const rules =
-    typeof shiftRules === "string" ? JSON.parse(shiftRules || "{}") : shiftRules;
-
-  const shifts = Array.isArray(rules?.shifts) ? rules.shifts : [];
-
-  if (shifts.length === 0) return null;
-
-  const { year, month, day, hour, minute } = getAthensDateParts(date);
-  const currentMinutes = hour * 60 + minute;
-
-  const today = { year, month, day };
-  const yesterday = shiftDatePlusDays(year, month, day, -1);
-  const tomorrow = shiftDatePlusDays(year, month, day, 1);
-
-  // A login made during the handover window belongs to the upcoming shift,
-  // even while the previous shift is still in progress.
-  const upcomingShift = shifts
-    .map((shift) => {
-      const startMinutes = parseTimeToMinutes(shift.start);
-      const endMinutes = parseTimeToMinutes(shift.end);
-
-      if (
-        startMinutes === null ||
-        endMinutes === null ||
-        startMinutes === endMinutes
-      ) {
-        return null;
-      }
-
-      const minutesUntilStart =
-        (startMinutes - currentMinutes + 1440) % 1440;
-
-      if (minutesUntilStart > SHIFT_LOGIN_GRACE_MINUTES) {
-        return null;
-      }
-
-      const startDate =
-        startMinutes < currentMinutes && minutesUntilStart > 0
-          ? tomorrow
-          : today;
-      const endDate =
-        startMinutes > endMinutes
-          ? shiftDatePlusDays(
-              startDate.year,
-              startDate.month,
-              startDate.day,
-              1
-            )
-          : startDate;
-
-      return {
-        minutesUntilStart,
-        start: toPgTimestamp(startDate, shift.start),
-        end: toPgTimestamp(endDate, shift.end),
-        label: `${shift.start}–${shift.end}`,
-      };
-    })
-    .filter(Boolean)
-    .sort((a, b) => a.minutesUntilStart - b.minutesUntilStart)[0];
-
-  if (upcomingShift) {
-    return {
-      start: upcomingShift.start,
-      end: upcomingShift.end,
-      label: upcomingShift.label,
-    };
-  }
-
-  for (const shift of shifts) {
-    const startMinutes = parseTimeToMinutes(shift.start);
-    const endMinutes = parseTimeToMinutes(shift.end);
-
-    if (startMinutes === null || endMinutes === null) continue;
-
-    const label = `${shift.start}–${shift.end}`;
-
-    // Same-day shift, e.g. 07:00–15:00
-    if (startMinutes < endMinutes) {
-      if (currentMinutes >= startMinutes && currentMinutes < endMinutes) {
-        return {
-          start: toPgTimestamp(today, shift.start),
-          end: toPgTimestamp(today, shift.end),
-          label,
-        };
-      }
-    }
-
-    // Overnight shift, e.g. 23:00–07:00
-    if (startMinutes > endMinutes) {
-      if (currentMinutes >= startMinutes) {
-        return {
-          start: toPgTimestamp(today, shift.start),
-          end: toPgTimestamp(tomorrow, shift.end),
-          label,
-        };
-      }
-
-      if (currentMinutes < endMinutes) {
-        return {
-          start: toPgTimestamp(yesterday, shift.start),
-          end: toPgTimestamp(today, shift.end),
-          label,
-        };
-      }
-    }
-  }
-
-  return null;
 }
 
 async function generateScheduledShiftsForSite(siteId, targetDate) {
@@ -3901,11 +3799,9 @@ async function detectShiftDelayEvents() {
       ORDER BY inactive.ended_at DESC
       LIMIT 1
     ) resumed ON TRUE
-    WHERE ss.scheduled_start + INTERVAL '15 minutes'
-          <= (NOW() AT TIME ZONE 'Europe/Athens')
-
-      AND ss.scheduled_end >
-          (NOW() AT TIME ZONE 'Europe/Athens')
+    WHERE ((ss.scheduled_start AT TIME ZONE COALESCE(delay_company.timezone, 'Europe/Athens'))
+           + INTERVAL '15 minutes') <= NOW()
+      AND (ss.scheduled_end AT TIME ZONE COALESCE(delay_company.timezone, 'Europe/Athens')) > NOW()
 
       AND (
         resumed.changed_at IS NULL
@@ -3921,12 +3817,20 @@ async function detectShiftDelayEvents() {
     ON operational_guard.id = gs.guard_id
   WHERE gs.site_id = ss.site_id
     AND operational_guard.access_mode = 'standard'
-    AND gs.login_time >= ss.scheduled_start - INTERVAL '15 minutes'
-    AND gs.login_time <= ss.scheduled_start + INTERVAL '15 minutes'
     AND gs.scheduled_shift_start = ss.scheduled_start
     AND gs.scheduled_shift_end = ss.scheduled_end
-    AND COALESCE(gs.logout_time, ss.scheduled_start + INTERVAL '15 minutes')
-        >= ss.scheduled_start + INTERVAL '15 minutes'
+    AND CASE WHEN gs.scheduled_shift_start_at IS NULL THEN
+      gs.login_time BETWEEN ss.scheduled_start - INTERVAL '15 minutes'
+        AND ss.scheduled_start + INTERVAL '15 minutes'
+      AND (gs.logout_time IS NULL OR gs.logout_time >= ss.scheduled_start + INTERVAL '15 minutes')
+    ELSE
+      guard_ops_source_time('session', 'login_time', gs.login_time::text, gs.id::text)
+        BETWEEN gs.scheduled_shift_start_at - INTERVAL '15 minutes'
+          AND gs.scheduled_shift_start_at + INTERVAL '15 minutes'
+      AND (gs.logout_time IS NULL OR
+        guard_ops_source_time('session', 'logout_time', gs.logout_time::text, gs.id::text)
+          >= gs.scheduled_shift_start_at + INTERVAL '15 minutes')
+    END
 )
 
       AND NOT EXISTS (
@@ -4156,19 +4060,19 @@ async function syncScheduledShiftsForSession(sessionId, queryable = pool) {
       ss.id,
       gs.id,
       gs.guard_id,
-      GREATEST(gs.login_time, ss.scheduled_start),
+      GREATEST(event_time.login_local, ss.scheduled_start),
       CASE
-  WHEN gs.logout_time IS NULL THEN NULL
-  ELSE LEAST(gs.logout_time, ss.scheduled_end)
+  WHEN event_time.logout_local IS NULL THEN NULL
+  ELSE LEAST(event_time.logout_local, ss.scheduled_end)
 END,
        GREATEST(
   FLOOR(
     CASE
-      WHEN gs.logout_time IS NULL THEN 0
+      WHEN event_time.logout_local IS NULL THEN 0
       ELSE
         EXTRACT(EPOCH FROM (
-          LEAST(gs.logout_time, ss.scheduled_end)
-          - GREATEST(gs.login_time, ss.scheduled_start)
+          LEAST(event_time.logout_local, ss.scheduled_end)
+          - GREATEST(event_time.login_local, ss.scheduled_start)
         )) / 60
     END
   ),
@@ -4176,6 +4080,14 @@ END,
 ),
       (NOW() AT TIME ZONE 'Europe/Athens')
     FROM guard_sessions gs
+    CROSS JOIN LATERAL (
+      SELECT CASE WHEN gs.scheduled_shift_timezone IS NULL THEN gs.login_time
+          ELSE (COALESCE(guard_ops_source_time('session', 'login_time', gs.login_time::text, gs.id::text),
+            gs.login_time AT TIME ZONE 'Europe/Athens')) AT TIME ZONE gs.scheduled_shift_timezone END AS login_local,
+        CASE WHEN gs.scheduled_shift_timezone IS NULL THEN gs.logout_time
+          ELSE (COALESCE(guard_ops_source_time('session', 'logout_time', gs.logout_time::text, gs.id::text),
+            gs.logout_time AT TIME ZONE 'Europe/Athens')) AT TIME ZONE gs.scheduled_shift_timezone END AS logout_local
+    ) event_time
 JOIN guards operational_guard
   ON operational_guard.id = gs.guard_id
 JOIN scheduled_shifts ss
@@ -4189,8 +4101,8 @@ JOIN scheduled_shifts ss
    )
    OR (
      gs.scheduled_shift_start IS NULL
-     AND gs.login_time >= ss.scheduled_start - INTERVAL '15 minutes'
-     AND gs.login_time < ss.scheduled_end
+     AND event_time.login_local >= ss.scheduled_start - INTERVAL '15 minutes'
+     AND event_time.login_local < ss.scheduled_end
    )
  )
 WHERE gs.id = $1
@@ -4315,7 +4227,7 @@ AND last_session.overlap_end >= ss.scheduled_end - INTERVAL '15 minutes'
       FROM scheduled_shift_sessions sss
       JOIN guard_sessions gs ON gs.id = sss.guard_session_id
       WHERE sss.scheduled_shift_id = total_coverage.scheduled_shift_id
-        AND gs.logout_time IS NULL
+        AND gs.logout_time IS NULL AND ${shiftAccessOpen("gs")}
     ) active_sessions ON TRUE
 
     WHERE ss.id = total_coverage.scheduled_shift_id
@@ -4337,9 +4249,7 @@ async function expireGuardSessionsPastShiftGrace() {
           ON g.id = gs.guard_id
         WHERE gs.logout_time IS NULL
           AND g.access_mode = 'standard'
-          AND gs.scheduled_shift_end IS NOT NULL
-          AND gs.scheduled_shift_end + INTERVAL '15 minutes'
-              <= (NOW() AT TIME ZONE 'Europe/Athens')
+          AND ${shiftAccessExpiry("gs")} <= NOW()
         FOR UPDATE OF gs SKIP LOCKED
       )
       UPDATE guard_sessions gs
@@ -4370,7 +4280,7 @@ async function expireGuardSessionsPastShiftGrace() {
     await client.query("COMMIT");
 
     for (const row of closedResult.rows) {
-      await syncScheduledShiftsForSession(row.id);
+      await syncScheduledShiftsForSession(row.id, client);
     }
 
     if (closedResult.rows.length > 0) {
@@ -4578,73 +4488,42 @@ for (const row of closedSessions.rows) {
   await syncScheduledShiftsForSession(row.id);
 }
 
-    const siteResult = await pool.query(
-  `
-  SELECT shift_rules
-  FROM sites
-  WHERE id = $1
-  `,
-  [guard.site_id]
-);
-
-const scheduledShift =
-  siteResult.rows.length > 0
-    ? getScheduledShiftFromRules(siteResult.rows[0].shift_rules)
-    : null;
-
-    console.log("SCHEDULED SHIFT:");
-
     const sessionResult = await pool.query(
       `
       WITH company_gate AS (
-        SELECT login_company.status
+        SELECT login_company.status, login_site.shift_rules,
+          COALESCE(NULLIF(login_company.timezone, ''), 'Europe/Athens') AS timezone
         FROM sites login_site
         JOIN companies login_company ON login_company.id = login_site.company_id
         WHERE login_site.id = $2
         FOR SHARE OF login_company
+      ), created_session AS (
+        INSERT INTO guard_sessions (
+          guard_id, site_id, login_time, last_heartbeat, status,
+          session_token, device_info, ip_address, created_at,
+          scheduled_shift_start, scheduled_shift_end, scheduled_shift_label,
+          scheduled_shift_start_at, scheduled_shift_end_at, scheduled_shift_timezone
+        )
+        SELECT $1, $2,
+          CASE WHEN set_config('aegis.guard_login_basis','Europe/Athens@'||md5(current_query()),true) IS NOT NULL
+            THEN (NOW() AT TIME ZONE 'Europe/Athens') END,
+          NOW() AT TIME ZONE 'Europe/Athens', 'online', $3, $4, $5, NOW() AT TIME ZONE 'Europe/Athens',
+          picked.shift_start, picked.shift_end, picked.label, picked.start_at, picked.end_at,
+          CASE WHEN picked.start_at IS NOT NULL THEN company_gate.timezone END
+        FROM company_gate
+        LEFT JOIN LATERAL (
+          ${selectShiftAtCheckIn("company_gate.shift_rules", "company_gate.timezone", "NOW()")}
+        ) picked ON TRUE
+        WHERE company_gate.status IN ('active', 'pilot')
+        RETURNING *
       )
-      INSERT INTO guard_sessions (
-    guard_id,
-    site_id,
-    login_time,
-    last_heartbeat,
-    status,
-    session_token,
-    device_info,
-    ip_address,
-    created_at,
-    scheduled_shift_start,
-    scheduled_shift_end,
-    scheduled_shift_label
-  )
-  SELECT
-  $1,
-  $2,
-  CASE WHEN set_config('aegis.guard_login_basis','Europe/Athens@'||md5(current_query()),true) IS NOT NULL THEN (NOW() AT TIME ZONE 'Europe/Athens') END,
-  (NOW() AT TIME ZONE 'Europe/Athens'),
-  'online',
-  $3,
-  $4,
-  $5,
-  (NOW() AT TIME ZONE 'Europe/Athens'),
-  $6::timestamp,
-  $7::timestamp,
-  $8
-  FROM company_gate
-  WHERE company_gate.status IN ('active', 'pilot')
-  RETURNING *
-  `,
-  [
-  guard.id,
-  guard.site_id,
-  sessionToken,
-  device_info || null,
-  req.ip || null,
-  scheduledShift?.start || null,
-  scheduledShift?.end || null,
-  scheduledShift?.label || null
-]
-);
+      SELECT created_session.*,
+        COALESCE(created_session.scheduled_shift_start::date,
+          (NOW() AT TIME ZONE company_gate.timezone)::date)::text AS scheduled_shift_date
+      FROM created_session CROSS JOIN company_gate
+      `,
+      [guard.id, guard.site_id, sessionToken, device_info || null, req.ip || null]
+    );
 
 if (sessionResult.rows.length === 0) {
   return res.status(403).json({
@@ -4659,16 +4538,9 @@ console.log("GUARD_SESSION_CREATED");
 if (
   guard.access_mode !== ACCESS_MODE_READ_ONLY
 ) {
-  const scheduledShiftDate =
-    scheduledShift?.start?.slice(0, 10) ||
-    (() => {
-      const athensToday = getAthensDateParts(new Date());
-      return `${athensToday.year}-${pad2(athensToday.month)}-${pad2(athensToday.day)}`;
-    })();
-
   await generateScheduledShiftsForSite(
     guard.site_id,
-    scheduledShiftDate
+    sessionResult.rows[0].scheduled_shift_date
   );
 
   await syncScheduledShiftsForSession(
@@ -5040,9 +4912,7 @@ LEFT JOIN guard_sessions gs
   AND s.status = 'active'
   AND gs.logout_time IS NULL
   AND (
-    gs.scheduled_shift_end IS NULL
-    OR gs.scheduled_shift_end + INTERVAL '15 minutes'
-       > (NOW() AT TIME ZONE 'Europe/Athens')
+    ${shiftAccessOpen("gs")}
   )
   AND EXISTS (
     SELECT 1
@@ -5126,9 +4996,7 @@ INNER JOIN sites current_assignment ON current_assignment.id=g.site_id AND curre
 WHERE gs.logout_time IS NULL
   AND g.access_mode = 'standard'
   AND (
-    gs.scheduled_shift_end IS NULL
-    OR gs.scheduled_shift_end + INTERVAL '15 minutes'
-       > (NOW() AT TIME ZONE 'Europe/Athens')
+    ${shiftAccessOpen("gs")}
   )
         AND (
           $1::boolean IS FALSE
@@ -5537,268 +5405,12 @@ app.get(
   requireAuth,
   async (req, res) => {
     try {
-      const tenantBypass = false;
-
-      const result = await pool.query(
-        `
-      SELECT
-        ss.id,
-        s.company_id,
-
-        ss.guard_id,
-        COALESCE(g.full_name, g.username, 'No Login') AS full_name,
-
-        ss.site_id,
-        s.name AS site_name,
-        s.location AS site_location,
-
-        to_char(ss.scheduled_start, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS shift_start,
-to_char(ss.scheduled_end, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS shift_end,
-
-FLOOR(
-  EXTRACT(EPOCH FROM (ss.scheduled_end - ss.scheduled_start)) / 60
-)::int AS shift_minutes,
-
-        ss.shift_label AS shift_label,
-
-        ss.actual_login_time AS check_in_time,
-        ss.actual_logout_time AS check_out_time,
-        ss.updated_at AS last_seen,
-
-        ss.coverage_minutes,
-        ss.uncovered_minutes,
-        ss.coverage_percent,
-        COALESCE(
-  (
-    SELECT SUM(
-      CASE
-        WHEN gs.logout_time IS NULL THEN
-          GREATEST(
-            FLOOR(
-              EXTRACT(EPOCH FROM (
-                LEAST((NOW() AT TIME ZONE 'Europe/Athens'), ss.scheduled_end)
-                - sss.overlap_start
-              )) / 60
-            ),
-            0
-          )
-        ELSE COALESCE(sss.coverage_minutes, 0)
-      END
-    )
-    FROM scheduled_shift_sessions sss
-    JOIN guard_sessions gs
-      ON gs.id = sss.guard_session_id
-    WHERE sss.scheduled_shift_id = ss.id
-  ),
-  0
-)::int AS live_coverage_minutes,
-
-ROUND(
-  (
-    COALESCE(
-      (
-        SELECT SUM(
-          CASE
-            WHEN gs.logout_time IS NULL THEN
-              GREATEST(
-                FLOOR(
-                  EXTRACT(EPOCH FROM (
-                    LEAST((NOW() AT TIME ZONE 'Europe/Athens'), ss.scheduled_end)
-                    - sss.overlap_start
-                  )) / 60
-                ),
-                0
-              )
-            ELSE COALESCE(sss.coverage_minutes, 0)
-          END
-        )
-        FROM scheduled_shift_sessions sss
-        JOIN guard_sessions gs
-          ON gs.id = sss.guard_session_id
-        WHERE sss.scheduled_shift_id = ss.id
-      ),
-      0
-    )
-    /
-    NULLIF(
-      FLOOR(EXTRACT(EPOCH FROM (ss.scheduled_end - ss.scheduled_start)) / 60),
-      0
-    )
-  ) * 100,
-  2
-) AS live_coverage_percent,
-        ss.login_delay_minutes,
-        ss.logout_delay_minutes,
-        ss.early_logout_minutes,
-        ss.guard_session_id,
-        ss.created_at,
-
-        EXISTS (
-          SELECT 1
-          FROM scheduled_shift_sessions sss
-          JOIN guard_sessions gs
-            ON gs.id = sss.guard_session_id
-          WHERE sss.scheduled_shift_id = ss.id
-            AND gs.logout_time IS NULL
-        ) AS online,
-
-        EXISTS (
-          SELECT 1
-          FROM scheduled_shift_sessions sss
-          JOIN guard_sessions gs
-            ON gs.id = sss.guard_session_id
-          WHERE sss.scheduled_shift_id = ss.id
-            AND gs.logout_time IS NULL
-            AND gs.last_heartbeat > (NOW() AT TIME ZONE 'Europe/Athens') - INTERVAL '90 seconds'
-        ) AS is_currently_online,
-
-        CASE
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_start
-            THEN 'scheduled'
-
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') >= ss.scheduled_start
-            AND (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_end
-            AND EXISTS (
-              SELECT 1
-              FROM scheduled_shift_sessions sss
-              JOIN guard_sessions gs
-                ON gs.id = sss.guard_session_id
-              WHERE sss.scheduled_shift_id = ss.id
-                AND gs.logout_time IS NULL
-            )
-            THEN 'on_duty'
-
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') >= ss.scheduled_start
-            AND (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_end
-            AND COALESCE(ss.coverage_minutes, 0) > 0
-            THEN 'in_progress'
-
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') >= ss.scheduled_start
-            AND (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_end
-            THEN 'no_guard'
-
-          ELSE 'finished'
-        END AS operational_status,
-
-        CASE
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_end
-            THEN 'pending'
-
-          WHEN COALESCE(ss.coverage_minutes, 0) = 0
-            THEN 'missed'
-
-          WHEN ss.coverage_status = 'completed'
-            THEN 'completed'
-
-          ELSE 'partial_coverage'
-        END AS evaluation_status,
-
-        CASE
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_start
-            THEN 'scheduled'
-
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_end
-            AND EXISTS (
-              SELECT 1
-              FROM scheduled_shift_sessions sss
-              JOIN guard_sessions gs
-                ON gs.id = sss.guard_session_id
-              WHERE sss.scheduled_shift_id = ss.id
-                AND gs.logout_time IS NULL
-            )
-            THEN 'on_duty'
-
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_end
-            AND COALESCE(ss.coverage_minutes, 0) > 0
-            THEN 'in_progress'
-
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_end
-            THEN 'no_guard'
-
-          WHEN COALESCE(ss.coverage_minutes, 0) = 0
-            THEN 'missed'
-
-          WHEN ss.coverage_status = 'completed'
-            THEN 'completed'
-
-          ELSE 'partial_coverage'
-        END AS display_status,
-
-        COALESCE(
-          (
-            SELECT json_agg(
-              json_build_object(
-                'guard_session_id', sss.guard_session_id,
-                'guard_id', sss.guard_id,
-                'guard_name', COALESCE(sg.full_name, sg.username, 'Unknown Guard'),
-                'login_time', to_char(gs.login_time, 'YYYY-MM-DD"T"HH24:MI:SS.MS'),
-'logout_time', CASE
-  WHEN gs.logout_time IS NULL THEN NULL
-  ELSE to_char(gs.logout_time, 'YYYY-MM-DD"T"HH24:MI:SS.MS')
-END,
-'overlap_start', to_char(sss.overlap_start, 'YYYY-MM-DD"T"HH24:MI:SS.MS'),
-'overlap_end', CASE
-  WHEN sss.overlap_end IS NULL THEN NULL
-  ELSE to_char(sss.overlap_end, 'YYYY-MM-DD"T"HH24:MI:SS.MS')
-END,
-                'coverage_minutes',
-CASE
-  WHEN gs.logout_time IS NULL THEN
-    GREATEST(
-      FLOOR(
-        EXTRACT(EPOCH FROM (
-          LEAST((NOW() AT TIME ZONE 'Europe/Athens'), ss.scheduled_end)
-          - sss.overlap_start
-        )) / 60
-      ),
-      0
-    )
-  ELSE sss.coverage_minutes
-END
-              )
-              ORDER BY sss.overlap_start ASC
-            )
-            FROM scheduled_shift_sessions sss
-            JOIN guard_sessions gs
-              ON gs.id = sss.guard_session_id
-            LEFT JOIN guards sg
-              ON sg.id = sss.guard_id
-            WHERE sss.scheduled_shift_id = ss.id
-          ),
-          '[]'::json
-        ) AS sessions
-
-      FROM scheduled_shifts ss
-
-      LEFT JOIN guards g
-        ON g.id = ss.guard_id
-
-      LEFT JOIN sites s
-        ON s.id = ss.site_id
-
-        WHERE
-  (
-    $1::boolean IS FALSE
-    AND s.company_id = $2
-  )
-  AND ss.scheduled_end > to_char((NOW() AT TIME ZONE 'Europe/Athens')::date, 'YYYY-MM-DD')::timestamp
-  AND ss.scheduled_start < (
-    to_char((NOW() AT TIME ZONE 'Europe/Athens')::date + INTERVAL '1 day', 'YYYY-MM-DD')::timestamp
-    + INTERVAL '7 hours'
-  )
-
-ORDER BY ss.scheduled_start ASC
-        `,
-        [
-          tenantBypass,
-          req.auth.effective_company_id,
-        ]
-      );
-
-    res.json({
-      status: "ok",
-      shifts: result.rows
-    });
+      const day = req.query.date;
+      if (day !== undefined && !isShiftHistoryDay(day)) {
+        return res.status(400).json({ status: "error", message: "Invalid shift history date." });
+      }
+      const { rows: [history] } = await pool.query(shiftHistorySql, [req.auth.effective_company_id, day ?? null]);
+      return res.json({ status: "ok", ...(history || { shifts: [] }) });
 
   } catch (err) {
     console.error("Guard shift history error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
@@ -6061,9 +5673,7 @@ s.coverage_type,
         WHERE gs3.site_id = s.id
           AND gs3.logout_time IS NULL
           AND (
-            gs3.scheduled_shift_end IS NULL
-            OR gs3.scheduled_shift_end + INTERVAL '15 minutes'
-               > (NOW() AT TIME ZONE 'Europe/Athens')
+            ${shiftAccessOpen("gs3")}
           )
           AND EXISTS (
   SELECT 1
@@ -6089,9 +5699,7 @@ CASE
     WHERE gs3.site_id = s.id
       AND gs3.logout_time IS NULL
       AND (
-        gs3.scheduled_shift_end IS NULL
-        OR gs3.scheduled_shift_end + INTERVAL '15 minutes'
-           > (NOW() AT TIME ZONE 'Europe/Athens')
+        ${shiftAccessOpen("gs3")}
       )
       AND EXISTS (
   SELECT 1
@@ -6112,9 +5720,7 @@ CASE
     WHERE gs3.site_id = s.id
       AND gs3.logout_time IS NULL
       AND (
-        gs3.scheduled_shift_end IS NULL
-        OR gs3.scheduled_shift_end + INTERVAL '15 minutes'
-           > (NOW() AT TIME ZONE 'Europe/Athens')
+        ${shiftAccessOpen("gs3")}
       )
       AND EXISTS (
   SELECT 1
@@ -6138,9 +5744,7 @@ END AS status_class
     WHERE gs.site_id = s.id
       AND gs.logout_time IS NULL
       AND (
-        gs.scheduled_shift_end IS NULL
-        OR gs.scheduled_shift_end + INTERVAL '15 minutes'
-           > (NOW() AT TIME ZONE 'Europe/Athens')
+        ${shiftAccessOpen("gs")}
       )
       AND g.access_mode = 'standard'
       AND EXISTS(SELECT 1 FROM sites current_assignment WHERE current_assignment.id=g.site_id AND current_assignment.company_id=s.company_id AND current_assignment.status <> 'archived')
@@ -10012,6 +9616,9 @@ app.get(
         gs.scheduled_shift_start,
         gs.scheduled_shift_end,
         gs.scheduled_shift_label,
+        ${shiftInstant("gs", "start")} AS shift_start_at,
+        ${shiftInstant("gs", "end")} AS shift_end_at,
+        ${shiftAccessExpiry("gs")} AS shift_access_expires_at,
         g.full_name AS guard_name,
         s.name AS site_name,
         s.location AS site_location
@@ -10041,48 +9648,21 @@ app.get(
     const boardResult = await pool.query(
       `
       WITH active_session AS (
-        SELECT
-          $1::int AS guard_id,
-          $2::int AS session_id,
-          $3::int AS site_id,
-          $5::timestamp AS scheduled_shift_start,
-          $6::timestamp AS scheduled_shift_end
+        SELECT $1::int AS guard_id, $2::int AS session_id, $3::int AS site_id,
+          $5::timestamptz AS shift_start_at, $6::timestamptz AS shift_end_at
       ),
-
       latest_reactivation AS (
-        SELECT MAX(ended_at AT TIME ZONE $4::text) AS resumed_at
-        FROM company_inactive_intervals
-        WHERE company_id = $7::int
-          AND ended_at IS NOT NULL
+        SELECT MAX(ended_at) AS resumed_at FROM company_inactive_intervals
+        WHERE company_id = $7::int AND ended_at IS NOT NULL
       ),
-
       operational_window AS (
         SELECT
-          GREATEST(
-            CASE
-              WHEN scheduled_shift_start IS NOT NULL
-                AND scheduled_shift_end IS NOT NULL
-                AND scheduled_shift_end > scheduled_shift_start
-                THEN scheduled_shift_start
-              ELSE (NOW() AT TIME ZONE $4::text)::date::timestamp
-            END,
-            COALESCE(
-              (SELECT resumed_at FROM latest_reactivation),
-              '-infinity'::timestamp
-            )
-          ) AS window_start,
-          CASE
-            WHEN scheduled_shift_start IS NOT NULL
-              AND scheduled_shift_end IS NOT NULL
-              AND scheduled_shift_end > scheduled_shift_start
-              THEN scheduled_shift_end
-            ELSE ((NOW() AT TIME ZONE $4::text)::date + INTERVAL '1 day')
-          END AS window_end,
-          (
-            scheduled_shift_start IS NOT NULL
-            AND scheduled_shift_end IS NOT NULL
-            AND scheduled_shift_end > scheduled_shift_start
-          ) AS has_scheduled_shift
+          GREATEST(CASE WHEN shift_end_at > shift_start_at THEN shift_start_at
+            ELSE date_trunc('day', NOW() AT TIME ZONE $4::text) AT TIME ZONE $4::text END,
+            (SELECT resumed_at FROM latest_reactivation)) AS starts_at,
+          CASE WHEN shift_end_at > shift_start_at THEN shift_end_at
+            ELSE ((NOW() AT TIME ZONE $4::text)::date + INTERVAL '1 day') AT TIME ZONE $4::text END AS ends_at,
+          CASE WHEN shift_end_at > shift_start_at THEN shift_end_at END AS shift_ends_at
         FROM active_session
       ),
 
@@ -10095,12 +9675,13 @@ app.get(
           ps.patrol_point_id AS point_id,
           pp.point_name AS checkpoint,
           ps.reminder_minutes_before,
+          $4::text AS source_zone,
           gs.expected_slot AS scheduled_at
         FROM patrol_schedules ps
 
         JOIN patrol_points pp
           ON pp.id = ps.patrol_point_id
-          AND pp.active = true
+          AND pp.site_id = ps.site_id AND pp.active = true
 
         CROSS JOIN LATERAL (
           SELECT
@@ -10110,20 +9691,17 @@ app.get(
             ) AS anchor_time
         ) w
 
-        CROSS JOIN LATERAL generate_series(
-          w.anchor_time,
-          w.anchor_time + INTERVAL '365 days',
-          (ps.interval_hours || ' hours')::interval
-        ) AS gs(expected_slot)
+        CROSS JOIN operational_window ow
+        CROSS JOIN LATERAL ${recurringSlots("w.anchor_time", "ps.interval_hours",
+          "(ow.starts_at AT TIME ZONE $4::text)::date",
+          "(ow.ends_at AT TIME ZONE $4::text)::date + INTERVAL '1 day'"
+        )} AS gs(expected_slot)
 
         WHERE ps.schedule_type = 'recurring'
           AND ps.active = true
           AND ps.site_id = (SELECT site_id FROM active_session)
           AND ps.start_time IS NOT NULL
           AND ps.interval_hours IS NOT NULL
-          AND gs.expected_slot >= (SELECT window_start FROM operational_window)
-          AND gs.expected_slot < (SELECT window_end FROM operational_window)
-          AND is_company_operational_at($7::int, gs.expected_slot, $4::text)
       ),
 
       manual_slots AS (
@@ -10135,25 +9713,17 @@ app.get(
           ps.patrol_point_id AS point_id,
           pp.point_name AS checkpoint,
           ps.reminder_minutes_before,
+          $4::text AS source_zone,
           (ps.scheduled_date::timestamp + ps.scheduled_time) AS scheduled_at
         FROM patrol_schedules ps
 
         JOIN patrol_points pp
           ON pp.id = ps.patrol_point_id
-          AND pp.active = true
+          AND pp.site_id = ps.site_id AND pp.active = true
 
         WHERE ps.schedule_type = 'manual'
           AND ps.active = true
           AND ps.site_id = (SELECT site_id FROM active_session)
-          AND (ps.scheduled_date::timestamp + ps.scheduled_time)
-            >= (SELECT window_start FROM operational_window)
-          AND (ps.scheduled_date::timestamp + ps.scheduled_time)
-            < (SELECT window_end FROM operational_window)
-          AND is_company_operational_at(
-            $7::int,
-            ps.scheduled_date::timestamp + ps.scheduled_time,
-            $4::text
-          )
       ),
 
       random_slots AS (
@@ -10165,19 +9735,18 @@ app.get(
           rpo.patrol_point_id AS point_id,
           pp.point_name AS checkpoint,
           ${PATROL_TIMING.revealMinutesBefore}::int AS reminder_minutes_before,
+          rpd.timezone AS source_zone,
           rpo.scheduled_at
         FROM random_patrol_occurrences rpo
         INNER JOIN random_patrol_days rpd ON rpd.id = rpo.random_patrol_day_id
         INNER JOIN patrol_points pp
-          ON pp.id = rpo.patrol_point_id AND pp.active = TRUE
+          ON pp.id = rpo.patrol_point_id AND pp.site_id = rpo.site_id AND pp.active = TRUE
         WHERE rpo.site_id = (SELECT site_id FROM active_session)
           AND rpo.company_id = $7::int
-          AND rpd.company_id = $7::int
-          AND rpo.scheduled_at >= (SELECT window_start FROM operational_window)
-          AND rpo.scheduled_at < (SELECT window_end FROM operational_window)
-          AND is_company_operational_at($7::int, rpo.scheduled_at, $4::text)
-          AND (NOW() AT TIME ZONE $4::text) >=
-            rpo.scheduled_at - INTERVAL '${PATROL_TIMING.revealMinutesBefore} minutes'
+          AND rpd.company_id = $7::int AND rpd.site_id = rpo.site_id
+          AND rpd.patrol_point_id = rpo.patrol_point_id
+          AND NOW() >= (rpo.scheduled_at AT TIME ZONE rpd.timezone)
+            - INTERVAL '${PATROL_TIMING.revealMinutesBefore} minutes'
       ),
 
       patrol_items AS (
@@ -10189,114 +9758,44 @@ app.get(
       ),
 
       enriched AS (
-        SELECT
-          pi.*,
-
-          (
-            pi.scheduled_at - INTERVAL '${PATROL_TIMING.scanOpenMinutesBefore} minutes'
-          ) AS scan_available_from,
-
-          CASE
-            WHEN ow.has_scheduled_shift
-              THEN LEAST(
-                pi.scheduled_at + INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes',
-                ow.window_end
-              )
-            ELSE pi.scheduled_at + INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes'
-          END AS scan_available_until,
-
-          CASE
-            WHEN ow.has_scheduled_shift
-              THEN LEAST(
-                pi.scheduled_at + INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes',
-                ow.window_end
-              )
-            ELSE pi.scheduled_at + INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes'
-          END AS missed_at,
-
-          EXISTS (
-            SELECT 1
-            FROM patrol_logs pl
-            WHERE pl.site_id = pi.site_id
-              AND pl.point_id = pi.point_id
-              AND COALESCE(pl.schedule_type, pi.schedule_type) = pi.schedule_type
-              AND (
-                pi.schedule_type = 'manual'
-                AND pl.schedule_id = pi.schedule_id
-                OR
-                pi.schedule_type = 'recurring'
-                AND pl.scheduled_at = pi.scheduled_at
-                OR
-                pi.schedule_type = 'random'
-                AND pl.random_occurrence_id = pi.schedule_id
-              )
-          ) AS already_completed
+        SELECT pi.*, timing.scheduled_instant,
+          ${scanOpensAt("timing.scheduled_instant")} AS opens_at,
+          ${scanClosesAt("timing.scheduled_instant", "ow.shift_ends_at")} AS closes_at,
+          completion.status AS completed_status
         FROM patrol_items pi
         CROSS JOIN operational_window ow
+        CROSS JOIN LATERAL (
+          SELECT pi.scheduled_at AT TIME ZONE pi.source_zone AS scheduled_instant
+        ) timing
+        LEFT JOIN LATERAL (
+          SELECT CASE WHEN pl.completion_status = 'completed_late'
+              OR (pl.completion_status IS NULL AND pl.delay_minutes > 0) THEN 'completed_late'
+            ELSE 'completed' END AS status
+          FROM patrol_logs pl
+          WHERE pl.site_id = pi.site_id AND pl.point_id = pi.point_id
+            AND ${matchesPatrolCompletion("pl", "pi.schedule_type", "pi.schedule_id", "pi.scheduled_at")}
+          ORDER BY pl.patrol_time DESC, pl.id DESC
+          LIMIT 1
+        ) completion ON TRUE
+        WHERE timing.scheduled_instant >= ow.starts_at AND timing.scheduled_instant < ow.ends_at
+          AND is_company_operational_at($7::int, pi.scheduled_at, pi.source_zone)
       )
-
-      SELECT
-        schedule_instance_id,
-        schedule_id,
-        schedule_type,
-        site_id,
-        point_id,
-        checkpoint,
-        reminder_minutes_before,
-        to_char(scheduled_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scheduled_at,
-        to_char(scan_available_from, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scan_available_from,
-        to_char(scan_available_until, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scan_available_until,
-
-        CASE
-          WHEN already_completed = true
-            THEN 'completed'
-
-          WHEN (NOW() AT TIME ZONE $4::text) < scan_available_from
-            THEN 'scheduled'
-
-          WHEN (NOW() AT TIME ZONE $4::text) >= scan_available_from
-            AND (NOW() AT TIME ZONE $4::text) < scheduled_at
-            THEN 'due_soon'
-
-          WHEN (NOW() AT TIME ZONE $4::text) >= scheduled_at
-            AND (NOW() AT TIME ZONE $4::text) < missed_at
-            THEN 'overdue'
-
-          WHEN (NOW() AT TIME ZONE $4::text) >= missed_at
-            THEN 'missed'
-
-          ELSE 'scheduled'
-        END AS status,
-
-        CASE
-          WHEN already_completed = true THEN false
-          WHEN (NOW() AT TIME ZONE $4::text) >= scan_available_from
-            AND (NOW() AT TIME ZONE $4::text) < missed_at
-            THEN true
-          ELSE false
-        END AS scan_enabled,
-
-        FLOOR(
-          EXTRACT(
-            EPOCH FROM (
-              (NOW() AT TIME ZONE $4::text) - scheduled_at
-            )
-          ) / 60
-        )::int AS minutes_delta
-
+      SELECT schedule_instance_id, schedule_id, schedule_type, site_id, point_id,
+        checkpoint, reminder_minutes_before,
+        ${scanOccurrenceId("schedule_type", "schedule_id", "scheduled_at")} AS occurrence_id,
+        to_char(scheduled_instant AT TIME ZONE $4::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scheduled_at,
+        to_char(opens_at AT TIME ZONE $4::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scan_available_from,
+        to_char(closes_at AT TIME ZONE $4::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scan_available_until,
+        scheduled_instant AS scheduled_at_utc,
+        opens_at AS scan_available_from_utc, closes_at AS scan_available_until_utc,
+        COALESCE(completed_status, ${occurrenceStatus("NOW()", "scheduled_instant", "opens_at", "closes_at")}) AS status,
+        completed_status IS NULL AND NOW() >= opens_at AND NOW() < closes_at AS scan_enabled,
+        FLOOR(EXTRACT(EPOCH FROM (NOW() - scheduled_instant)) / 60)::int AS minutes_delta
       FROM enriched
-
-      ORDER BY scheduled_at ASC, point_id ASC
+      ORDER BY scheduled_instant ASC, point_id ASC
       `,
-      [
-        guard_id,
-        session_id,
-        session.site_id,
-        companyTimezone,
-        session.scheduled_shift_start,
-        session.scheduled_shift_end,
-        session.company_id,
-      ]
+      [guard_id, session_id, session.site_id, companyTimezone,
+        session.shift_start_at, session.shift_end_at, session.company_id]
     );
 
     const completedResult = await pool.query(
@@ -10308,7 +9807,12 @@ app.get(
     pp.point_name AS checkpoint,
     COALESCE(pl.schedule_type, 'recurring') AS schedule_type,
     pl.schedule_id,
-    pl.scheduled_at,
+    ${scanOccurrenceId("CASE WHEN pl.random_occurrence_id IS NOT NULL THEN 'random' ELSE COALESCE(pl.schedule_type, 'recurring') END",
+      "COALESCE(pl.random_occurrence_id, pl.schedule_id)", "pl.scheduled_at")} AS occurrence_id,
+    to_char(
+      (pl.scheduled_at AT TIME ZONE COALESCE(rpd.timezone, $6::text)) AT TIME ZONE $6::text,
+      'YYYY-MM-DD"T"HH24:MI:SS.MS'
+    ) AS scheduled_at,
     pl.patrol_time,
     pl.delay_minutes,
     pl.completion_status,
@@ -10325,46 +9829,26 @@ app.get(
   FROM patrol_logs pl
   LEFT JOIN patrol_points pp
     ON pp.id = pl.point_id
-  WHERE pl.guard_id = $1
-    AND pl.site_id = $2
-    AND is_company_operational_at($5::int, pl.scheduled_at, $6::text)
-    AND (
-      (
-        $3::timestamp IS NOT NULL
-        AND $4::timestamp IS NOT NULL
-        AND $4::timestamp > $3::timestamp
-        AND pl.scheduled_at >= GREATEST(
-          $3::timestamp,
-          COALESCE(
-            (
-              SELECT MAX(ended_at AT TIME ZONE $6::text)
-              FROM company_inactive_intervals
-              WHERE company_id = $5::int
-                AND ended_at IS NOT NULL
-            ),
-            '-infinity'::timestamp
-          )
-        )
-        AND pl.scheduled_at < $4::timestamp
+  LEFT JOIN random_patrol_occurrences rpo ON rpo.id = pl.random_occurrence_id
+    AND rpo.site_id = pl.site_id AND rpo.company_id = $5::int
+  LEFT JOIN random_patrol_days rpd ON rpd.id = rpo.random_patrol_day_id AND rpd.company_id = $5::int
+  WHERE pl.guard_id = $1 AND pl.site_id = $2
+    AND is_company_operational_at($5::int, pl.scheduled_at, COALESCE(rpd.timezone, $6::text))
+    AND CASE WHEN $4::timestamptz > $3::timestamptz THEN
+      (pl.scheduled_at AT TIME ZONE COALESCE(rpd.timezone, $6::text)) >= GREATEST(
+        $3::timestamptz,
+        (SELECT MAX(ended_at) FROM company_inactive_intervals WHERE company_id = $5::int)
       )
-      OR
-      (
-        NOT (
-          $3::timestamp IS NOT NULL
-          AND $4::timestamp IS NOT NULL
-          AND $4::timestamp > $3::timestamp
-        )
-        AND pl.patrol_time >= NOW() - INTERVAL '24 hours'
-      )
-    )
+      AND (pl.scheduled_at AT TIME ZONE COALESCE(rpd.timezone, $6::text)) < $4::timestamptz
+    ELSE pl.patrol_time >= NOW() - INTERVAL '24 hours' END
   ORDER BY pl.patrol_time DESC
   LIMIT 20
   `,
   [
     guard_id,
     session.site_id,
-    session.scheduled_shift_start,
-    session.scheduled_shift_end,
+    session.shift_start_at,
+    session.shift_end_at,
     session.company_id,
     companyTimezone,
   ]
@@ -10383,6 +9867,9 @@ app.get(
         scheduled_shift_start: session.scheduled_shift_start,
         scheduled_shift_end: session.scheduled_shift_end,
         scheduled_shift_label: session.scheduled_shift_label,
+        shift_start_at: session.shift_start_at,
+        shift_end_at: session.shift_end_at,
+        shift_access_expires_at: session.shift_access_expires_at,
       },
       site: {
         id: session.site_id,
@@ -10580,9 +10067,7 @@ async function sendPushNotificationToGuard({
       AND ps.active = TRUE
       AND gs.logout_time IS NULL
       AND (
-        gs.scheduled_shift_end IS NULL
-        OR gs.scheduled_shift_end + INTERVAL '15 minutes'
-           > (NOW() AT TIME ZONE 'Europe/Athens')
+        ${shiftAccessOpen("gs")}
       )
     `,
     [guardId, sessionId, siteId]
@@ -10793,8 +10278,8 @@ async function runPatrolPushScheduler() {
           gs.id AS session_id,
           gs.guard_id,
           gs.site_id,
-          gs.scheduled_shift_start,
-          gs.scheduled_shift_end,
+          ${shiftInstant("gs", "start")} AS shift_start_at,
+          ${shiftInstant("gs", "end")} AS shift_end_at,
           s.name AS site_name,
           s.company_id,
           COALESCE(c.timezone, 'Europe/Athens') AS timezone
@@ -10810,9 +10295,7 @@ WHERE gs.logout_time IS NULL
   AND c.status IN ('active', 'pilot') AND s.status <> 'archived'
   AND EXISTS(SELECT 1 FROM sites current_assignment WHERE current_assignment.id=g.site_id AND current_assignment.company_id=s.company_id AND current_assignment.status <> 'archived')
   AND (
-    gs.scheduled_shift_end IS NULL
-    OR gs.scheduled_shift_end + INTERVAL '15 minutes'
-       > (NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))
+    ${shiftAccessOpen("gs")}
   )
 ORDER BY
   gs.guard_id,
@@ -10848,22 +10331,17 @@ ORDER BY
               + ps.start_time
             ) AS anchor_time,
             (NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))::date AS day_start,
-            ((NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))::date + INTERVAL '1 day') AS day_end
+            (((NOW() + INTERVAL '${PATROL_TIMING.revealMinutesBefore} minutes')
+              AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))::date + INTERVAL '1 day') AS day_end
         ) w
 
-        CROSS JOIN LATERAL generate_series(
-          w.anchor_time,
-          w.anchor_time + INTERVAL '365 days',
-          (ps.interval_hours || ' hours')::interval
-        ) AS gs(expected_slot)
+        CROSS JOIN LATERAL ${recurringSlots("w.anchor_time", "ps.interval_hours", "w.day_start", "w.day_end")} AS gs(expected_slot)
 
         WHERE ps.schedule_type = 'recurring'
           AND c.status IN ('active', 'pilot') AND s.status <> 'archived'
           AND ps.active = true
           AND ps.start_time IS NOT NULL
           AND ps.interval_hours IS NOT NULL
-          AND gs.expected_slot >= w.day_start
-          AND gs.expected_slot < w.day_end
           AND is_company_operational_at(
             c.id,
             gs.expected_slot,
@@ -10938,7 +10416,8 @@ ORDER BY
       enriched AS (
         SELECT
           pi.*,
-          pi.scheduled_at - INTERVAL '${PATROL_TIMING.revealMinutesBefore} minutes' AS reminder_at
+          pi.scheduled_at - INTERVAL '${PATROL_TIMING.revealMinutesBefore} minutes' AS reminder_at,
+          pi.scheduled_at AT TIME ZONE pi.timezone AS scheduled_instant
         FROM patrol_items pi
       )
 
@@ -10959,35 +10438,20 @@ ORDER BY
       JOIN active_sessions
         ON active_sessions.site_id = e.site_id
         AND (
-          active_sessions.scheduled_shift_start IS NULL
-          OR active_sessions.scheduled_shift_end IS NULL
-          OR active_sessions.scheduled_shift_end
-            <= active_sessions.scheduled_shift_start
-          OR (
-            e.scheduled_at >= active_sessions.scheduled_shift_start
-            AND e.scheduled_at < active_sessions.scheduled_shift_end
-          )
+          active_sessions.shift_end_at IS NULL
+          OR active_sessions.shift_start_at IS NULL
+          OR active_sessions.shift_end_at <= active_sessions.shift_start_at
+          OR (e.scheduled_instant >= active_sessions.shift_start_at
+            AND e.scheduled_instant < active_sessions.shift_end_at)
         )
 
-      WHERE (NOW() AT TIME ZONE e.timezone) >= e.reminder_at
-        AND (NOW() AT TIME ZONE e.timezone) < e.scheduled_at
-
+      WHERE NOW() >= e.scheduled_instant - INTERVAL '${PATROL_TIMING.revealMinutesBefore} minutes'
+        AND NOW() < e.scheduled_instant
         AND NOT EXISTS (
           SELECT 1
           FROM patrol_logs pl
-          WHERE pl.site_id = e.site_id
-            AND pl.point_id = e.point_id
-            AND COALESCE(pl.schedule_type, e.schedule_type) = e.schedule_type
-            AND (
-              e.schedule_type = 'manual'
-              AND pl.schedule_id = e.schedule_id
-              OR
-              e.schedule_type = 'recurring'
-              AND pl.scheduled_at = e.scheduled_at
-              OR
-              e.schedule_type = 'random'
-              AND pl.random_occurrence_id = e.schedule_id
-            )
+          WHERE pl.site_id = e.site_id AND pl.point_id = e.point_id
+            AND ${matchesPatrolCompletion("pl", "e.schedule_type", "e.schedule_id", "e.scheduled_at")}
         )
 
       ORDER BY e.scheduled_at ASC, e.point_id ASC
@@ -11082,29 +10546,34 @@ app.post("/push/test", requireGuardAuth, async (req, res) => {
 });
 
 app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
+  let resolvedOccurrenceId;
   try {
     const {
       schedule_id,
       schedule_type,
+      occurrence_id,
       qr_token,
       latitude,
       longitude,
       accuracy,
     } = req.body;
 
-    const normalizedScheduleId = Number(schedule_id);
-    const normalizedScheduleType = String(schedule_type || "").toLowerCase();
-    const normalizedQrToken =
-      typeof qr_token === "string" ? qr_token.trim() : "";
+    const selection = occurrence_id === undefined ? null : parseScanOccurrence(occurrence_id);
+    const suppliedScheduleId = schedule_id === undefined ? null : Number(schedule_id);
+    const suppliedScheduleType = String(schedule_type || "").toLowerCase();
+    const normalizedScheduleId = selection?.id ?? suppliedScheduleId;
+    const normalizedScheduleType = selection?.type || suppliedScheduleType;
+    const normalizedQrToken = typeof qr_token === "string" ? qr_token.trim() : "";
 
-    if (
-      !Number.isInteger(normalizedScheduleId) ||
-      normalizedScheduleId <= 0 ||
-      !normalizedQrToken
-    ) {
+    if ((occurrence_id !== undefined && !selection) ||
+        (selection && suppliedScheduleId !== null && suppliedScheduleId !== selection.id) ||
+        (selection && suppliedScheduleType && suppliedScheduleType !== selection.type) ||
+        !Number.isSafeInteger(normalizedScheduleId) || normalizedScheduleId <= 0 ||
+        !["", "recurring", "manual", "random"].includes(normalizedScheduleType) ||
+        !normalizedQrToken) {
       return res.status(400).json({
-        status: "error",
-        message: "A valid schedule_id and qr_token are required",
+        status: "error", code: "INVALID_PATROL_OCCURRENCE",
+        message: "Invalid patrol selection. Refresh the Patrol Board and select the patrol again.",
       });
     }
 
@@ -11112,8 +10581,8 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
     const sessionId = req.guard.session_id;
     const siteId = req.guard.site_id;
     const companyId = req.guard.company_id;
-    const scheduledShiftStart = req.guard.scheduled_shift_start;
-    const scheduledShiftEnd = req.guard.scheduled_shift_end;
+    const scheduledShiftStart = req.guard.shift_start_at;
+    const scheduledShiftEnd = req.guard.shift_end_at;
     const companyTimezone = await getCompanyTimezone(companyId);
 
     const patrolResult = normalizedScheduleType === "random"
@@ -11128,7 +10597,8 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
           pp.qr_token,
           pp.active AS point_active,
           ${PATROL_TIMING.revealMinutesBefore}::int AS reminder_minutes_before,
-          rpo.scheduled_at
+          to_char(rpo.scheduled_at, 'YYYY-MM-DD"T"HH24:MI:SS.US') AS scheduled_at,
+          rpd.timezone AS source_zone
         FROM random_patrol_occurrences rpo
         INNER JOIN random_patrol_days rpd ON rpd.id = rpo.random_patrol_day_id
         INNER JOIN patrol_points pp ON pp.id = rpo.patrol_point_id
@@ -11136,9 +10606,10 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
         WHERE rpo.id = $1
           AND rpo.site_id = $2
           AND rpo.company_id = $3
-          AND rpd.company_id = $3
+          AND rpd.company_id = $3 AND rpd.site_id = rpo.site_id
+          AND rpd.patrol_point_id = rpo.patrol_point_id
           AND s.company_id = $3
-          AND pp.active = TRUE
+          AND pp.active = TRUE AND pp.site_id = rpo.site_id
         LIMIT 1
         `,
         [normalizedScheduleId, siteId, companyId]
@@ -11153,12 +10624,12 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
         pp.point_name,
         pp.qr_token,
         pp.active AS point_active,
-        ps.reminder_minutes_before
+        ps.reminder_minutes_before, ps.active
 
       FROM patrol_schedules ps
 
       JOIN patrol_points pp
-        ON pp.id = ps.patrol_point_id
+        ON pp.id = ps.patrol_point_id AND pp.site_id = ps.site_id
 
       JOIN sites s
         ON s.id = ps.site_id
@@ -11166,17 +10637,19 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
       WHERE ps.id = $1
         AND ps.site_id = $2
         AND s.company_id = $3
-        AND ps.active = true
+        AND ($4::text = '' OR ps.schedule_type = $4)
+        AND (ps.active OR (ps.schedule_type = 'manual' AND ps.manual_status = 'completed'))
         AND pp.active = true
       LIMIT 1
         `,
-        [normalizedScheduleId, siteId, companyId]
+        [normalizedScheduleId, siteId, companyId, normalizedScheduleType]
       );
 
     if (patrolResult.rows.length === 0) {
       return res.status(404).json({
         status: "error",
-        message: "Scheduled patrol not found or inactive",
+        code: "PATROL_OCCURRENCE_NOT_FOUND",
+        message: "Selected patrol is no longer available. Refresh the Patrol Board.",
       });
     }
 
@@ -11185,279 +10658,119 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
     if (String(patrol.qr_token) !== normalizedQrToken) {
       return res.status(403).json({
         status: "error",
-        message: "QR token does not match this patrol checkpoint",
+        code: "PATROL_QR_MISMATCH",
+        message: "This QR code does not match the selected patrol checkpoint.",
       });
     }
 
-    const windowResult = patrol.schedule_type === "random"
-      ? await pool.query(
-        `
-        WITH occurrence_window AS (
-          SELECT
-            $1::timestamp AS scheduled_at,
-            (NOW() AT TIME ZONE $2::text) AS local_now,
-            $3::timestamp AS scheduled_shift_start,
-            $4::timestamp AS scheduled_shift_end,
-            (
-              $3::timestamp IS NOT NULL
-              AND $4::timestamp IS NOT NULL
-              AND $4::timestamp > $3::timestamp
-            ) AS has_scheduled_shift
-        )
-        SELECT
-          scheduled_at,
-          scheduled_at - INTERVAL '${PATROL_TIMING.scanOpenMinutesBefore} minutes' AS scan_available_from,
-          CASE
-            WHEN has_scheduled_shift
-              THEN LEAST(
-                scheduled_at + INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes',
-                scheduled_shift_end
-              )
-            ELSE scheduled_at + INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes'
-          END AS scan_available_until,
-          local_now,
-          CASE
-            WHEN local_now < scheduled_at - INTERVAL '${PATROL_TIMING.scanOpenMinutesBefore} minutes' THEN 'scheduled'
-            WHEN local_now >= CASE
-              WHEN has_scheduled_shift
-                THEN LEAST(
-                  scheduled_at + INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes',
-                  scheduled_shift_end
-                )
-              ELSE scheduled_at + INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes'
-            END THEN 'missed'
-            WHEN local_now < scheduled_at THEN 'due_soon'
-            ELSE 'overdue'
-          END AS current_status,
-          GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (local_now - scheduled_at)) / 60))::int AS delay_minutes
-        FROM occurrence_window
-        WHERE (
-          NOT has_scheduled_shift
-          OR (
-            scheduled_at >= scheduled_shift_start
-            AND scheduled_at < scheduled_shift_end
-          )
-        )
-          AND is_company_operational_at($5::int, scheduled_at, $2::text)
-        `,
-        [
-          patrol.scheduled_at,
-          companyTimezone,
-          scheduledShiftStart,
-          scheduledShiftEnd,
-          companyId,
-        ]
-      )
-      : await pool.query(
-        `
-      WITH schedule_context AS (
-        SELECT
-          ps.schedule_type,
-          ps.scheduled_date,
-          ps.scheduled_time,
-          ps.interval_hours,
-          ps.start_time,
-          (NOW() AT TIME ZONE $2::text) AS local_now,
-          $4::timestamp AS scheduled_shift_start,
-          $5::timestamp AS scheduled_shift_end,
-          (
-            $4::timestamp IS NOT NULL
-            AND $5::timestamp IS NOT NULL
-            AND $5::timestamp > $4::timestamp
-          ) AS has_scheduled_shift,
-          (
-            (ps.created_at AT TIME ZONE $2::text)::date
-            + ps.start_time
-          ) AS anchor_time
-        FROM patrol_schedules ps
-        WHERE ps.id = $1
-          AND ps.site_id = $3
-          AND ps.active = true
-      ),
-
-      recurring_index AS (
-        SELECT
-          sc.*,
-          FLOOR(
-            EXTRACT(EPOCH FROM (sc.local_now - sc.anchor_time))
-            / (sc.interval_hours * 3600)
-          )::bigint AS base_index
-        FROM schedule_context sc
-        WHERE sc.schedule_type = 'recurring'
-          AND sc.start_time IS NOT NULL
-          AND sc.interval_hours IS NOT NULL
-          AND sc.interval_hours > 0
-      ),
-
-      candidate_occurrences AS (
-        SELECT
-          (sc.scheduled_date::timestamp + sc.scheduled_time) AS scheduled_at,
-          sc.local_now,
-          sc.scheduled_shift_start,
-          sc.scheduled_shift_end,
-          sc.has_scheduled_shift
-        FROM schedule_context sc
-        WHERE sc.schedule_type = 'manual'
-          AND sc.scheduled_date IS NOT NULL
-          AND sc.scheduled_time IS NOT NULL
-
-        UNION ALL
-
-        SELECT
-          (
-            ri.anchor_time
-            + (candidate_index * ri.interval_hours) * INTERVAL '1 hour'
-          ) AS scheduled_at,
-          ri.local_now,
-          ri.scheduled_shift_start,
-          ri.scheduled_shift_end,
-          ri.has_scheduled_shift
-        FROM recurring_index ri
-        CROSS JOIN LATERAL generate_series(
-          GREATEST(ri.base_index, 0),
-          GREATEST(ri.base_index + 1, 0)
-        ) AS candidate(candidate_index)
-      ),
-
-      occurrence_windows AS (
-        SELECT
-          scheduled_at,
-          (
-            scheduled_at - INTERVAL '${PATROL_TIMING.scanOpenMinutesBefore} minutes'
-          ) AS scan_available_from,
-          CASE
-            WHEN has_scheduled_shift
-              THEN LEAST(
-                scheduled_at + INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes',
-                scheduled_shift_end
-              )
-            ELSE scheduled_at + INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes'
-          END AS scan_available_until,
-          CASE
-            WHEN has_scheduled_shift
-              THEN LEAST(
-                scheduled_at + INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes',
-                scheduled_shift_end
-              )
-            ELSE scheduled_at + INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes'
-          END AS missed_at,
-          local_now,
-          scheduled_shift_start,
-          scheduled_shift_end,
-          has_scheduled_shift
-        FROM candidate_occurrences
-      )
-
-      SELECT
-        scheduled_at,
-        scan_available_from,
-        scan_available_until,
-        local_now,
-        CASE
-          WHEN local_now < scan_available_from THEN 'scheduled'
-          WHEN local_now >= missed_at THEN 'missed'
-          WHEN local_now < scheduled_at THEN 'due_soon'
-          ELSE 'overdue'
-        END AS current_status,
-        GREATEST(
-          0,
-          FLOOR(
-            EXTRACT(EPOCH FROM (local_now - scheduled_at)) / 60
-          )
-        )::int AS delay_minutes
-      FROM occurrence_windows
-      WHERE (
-        NOT has_scheduled_shift
-        OR (
-          scheduled_at >= scheduled_shift_start
-          AND scheduled_at < scheduled_shift_end
-        )
-      )
-        AND is_company_operational_at($6::int, scheduled_at, $2::text)
-      ORDER BY
-        CASE
-          WHEN local_now >= scan_available_from
-            AND local_now < missed_at
-            THEN 0
-          ELSE 1
-        END,
-        ABS(EXTRACT(EPOCH FROM (local_now - scheduled_at))) ASC
-      LIMIT 1
-        `,
-        [
-          normalizedScheduleId,
-          companyTimezone,
-          siteId,
-          scheduledShiftStart,
-          scheduledShiftEnd,
-          companyId,
-        ]
-      );
-
-    if (windowResult.rows.length === 0) {
-      return res.status(409).json({
-        status: "error",
-        message: "No valid patrol occurrence could be resolved",
-        scan_enabled: false,
-      });
-    }
-
-    const scanWindow = windowResult.rows[0];
-
-    if (scanWindow.current_status === "scheduled") {
-      return res.status(403).json({
-        status: "error",
-        message: "Scan not allowed yet",
-        current_status: "scheduled",
-        scan_enabled: false,
-        scan_available_from: scanWindow.scan_available_from,
-        scan_available_until: scanWindow.scan_available_until,
-      });
-    }
-
-    if (scanWindow.current_status === "missed") {
-      return res.status(409).json({
-        status: "error",
-        message: "Patrol missed",
-        current_status: "missed",
-        scan_enabled: false,
-        scan_available_from: scanWindow.scan_available_from,
-        scan_available_until: scanWindow.scan_available_until,
-      });
-    }
-
-    const duplicateResult = await pool.query(
+    const sourceZone = patrol.source_zone || companyTimezone;
+    const windowResult = await pool.query(
       `
-      SELECT id
-      FROM patrol_logs
-      WHERE site_id = $1
-        AND point_id = $2
-        AND (
-          ($4 = 'random' AND random_occurrence_id = $3)
-          OR
-          ($4 <> 'random' AND schedule_id = $3 AND schedule_type = $4 AND scheduled_at = $5::timestamp)
-        )
+      WITH schedule_context AS (
+        SELECT ps.schedule_type, ps.scheduled_date, ps.scheduled_time, ps.interval_hours,
+          (ps.created_at AT TIME ZONE $2::text)::date + ps.start_time AS anchor_time,
+          NOW() AT TIME ZONE $2::text AS local_now
+        FROM patrol_schedules ps
+        WHERE $8::text <> 'random' AND ps.id = $1 AND ps.site_id = $3
+          AND (ps.active OR (ps.schedule_type = 'manual' AND ps.manual_status = 'completed'))
+      ),
+      candidates AS (
+        SELECT $7::timestamp AS scheduled_at WHERE $8::text = 'random'
+        UNION ALL
+        SELECT sc.scheduled_date + sc.scheduled_time
+        FROM schedule_context sc WHERE sc.schedule_type = 'manual'
+        UNION ALL
+        SELECT slot.scheduled_at
+        FROM schedule_context sc
+        CROSS JOIN LATERAL ${recurringSlots(
+          "sc.anchor_time", "sc.interval_hours",
+          "COALESCE($10::timestamp, sc.local_now - make_interval(hours => GREATEST(sc.interval_hours, 2)) - INTERVAL '1 hour')",
+          "COALESCE($10::timestamp + INTERVAL '1 microsecond', sc.local_now + make_interval(hours => sc.interval_hours) + INTERVAL '1 hour')"
+        )} AS slot(scheduled_at)
+        WHERE sc.schedule_type = 'recurring'
+      ),
+      timed AS (
+        SELECT scheduled_at, scheduled_at AT TIME ZONE $2::text AS scheduled_instant
+        FROM candidates WHERE scheduled_at IS NOT NULL
+      ),
+      occurrence_windows AS (
+        SELECT timed.*, ${scanOpensAt("scheduled_instant")} AS opens_at,
+          ${scanClosesAt("scheduled_instant", "CASE WHEN $5::timestamptz > $4::timestamptz THEN $5 END")} AS closes_at
+        FROM timed
+        WHERE (NOT COALESCE($5::timestamptz > $4::timestamptz, FALSE)
+            OR (scheduled_instant >= $4::timestamptz AND scheduled_instant < $5::timestamptz))
+          AND is_company_operational_at($6::int, scheduled_at, $2::text)
+      ),
+      outcomes AS (
+        SELECT w.*, completion.id AS completed_log_id,
+          ($12::boolean AND NOW() >= opens_at AND NOW() < closes_at AND completion.id IS NULL) AS eligible
+        FROM occurrence_windows w
+        LEFT JOIN LATERAL (
+          SELECT pl.id FROM patrol_logs pl
+          WHERE pl.site_id = $3 AND pl.point_id = $11
+            AND ${matchesPatrolCompletion("pl", "$8::text", "$1::bigint", "w.scheduled_at")}
+          ORDER BY pl.id DESC LIMIT 1
+        ) completion ON TRUE
+      )
+      SELECT ${scanOccurrenceId("$8::text", "$1::bigint", "scheduled_at")} AS occurrence_id,
+        to_char(scheduled_at, 'YYYY-MM-DD"T"HH24:MI:SS.US') AS scheduled_at,
+        to_char(scheduled_instant AT TIME ZONE $9::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scheduled_at_display,
+        to_char(opens_at AT TIME ZONE $2::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scan_available_from,
+        to_char(closes_at AT TIME ZONE $2::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scan_available_until,
+        to_char(opens_at AT TIME ZONE $9::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS opens_at_display,
+        to_char(closes_at AT TIME ZONE $9::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS closes_at_display,
+        scheduled_instant, opens_at, closes_at, eligible, completed_log_id,
+        COUNT(*) FILTER (WHERE eligible) OVER ()::int AS eligible_count,
+        ${occurrenceStatus("NOW()", "scheduled_instant", "opens_at", "closes_at")} AS current_status,
+        GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - scheduled_instant)) / 60))::int AS delay_minutes
+      FROM outcomes
+      ORDER BY eligible DESC, (NOW() >= opens_at AND NOW() < closes_at) DESC,
+        ABS(EXTRACT(EPOCH FROM (NOW() - scheduled_instant))), scheduled_instant
       LIMIT 1
       `,
-      [
-        patrol.site_id,
-        patrol.point_id,
-        normalizedScheduleId,
-        patrol.schedule_type,
-        scanWindow.scheduled_at,
-      ]
+      [normalizedScheduleId, sourceZone, siteId, scheduledShiftStart, scheduledShiftEnd,
+        companyId, patrol.scheduled_at ?? null, patrol.schedule_type, companyTimezone, selection?.scheduled ?? null,
+        patrol.point_id, patrol.active !== false]
     );
 
-    if (duplicateResult.rows.length > 0) {
+    const scanWindow = windowResult.rows[0];
+    if (!scanWindow || (selection && scanWindow.occurrence_id !== occurrence_id)) {
       return res.status(409).json({
-        status: "error",
-        message: "This patrol has already been completed",
-        patrol_log_id: duplicateResult.rows[0].id,
+        status: "error", code: "PATROL_OCCURRENCE_NOT_FOUND", scan_enabled: false,
+        message: "Selected patrol is no longer available for this shift. Refresh the Patrol Board.",
       });
     }
 
+    if (!selection && scanWindow.eligible_count > 1) {
+      return res.status(409).json({
+        status: "error", code: "PATROL_SELECTION_REQUIRED", scan_enabled: false,
+        message: "More than one patrol is open. Refresh the Patrol Board and select the exact scheduled patrol again. If this persists, reload the Guard Web App to update it.",
+      });
+    }
+
+    if (scanWindow.completed_log_id) {
+      return res.status(409).json({
+        status: "error", code: "PATROL_ALREADY_COMPLETED", scan_enabled: false,
+        message: "The selected patrol has already been completed.",
+        occurrence_id: scanWindow.occurrence_id, patrol_log_id: scanWindow.completed_log_id,
+      });
+    }
+
+    if (!scanWindow.eligible) {
+      const tooEarly = scanWindow.current_status === "scheduled";
+      return res.status(tooEarly ? 403 : 409).json({
+        status: "error", code: tooEarly ? "PATROL_SCAN_NOT_YET_OPEN" : "PATROL_SCAN_WINDOW_CLOSED",
+        message: tooEarly ? "The selected patrol scan window is not open yet." : "The selected patrol scan window has closed.",
+        occurrence_id: scanWindow.occurrence_id, current_status: scanWindow.current_status, scan_enabled: false,
+        scan_available_from: scanWindow.opens_at_display,
+        scan_available_until: scanWindow.closes_at_display,
+      });
+    }
+
+    resolvedOccurrenceId = scanWindow.occurrence_id;
     const insertResult = await pool.query(
       `
+      WITH recorded AS (
       INSERT INTO patrol_logs (
         site_id,
         point_id,
@@ -11478,19 +10791,45 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
         scan_available_from,
         scan_available_until
       )
-      VALUES (
+      SELECT
         $1,$2,$3,$4,$5,$6,$7,$8,
         NOW(),
         $9,$10,
         CASE
-          WHEN (NOW() AT TIME ZONE $16::text) > $9::timestamp + INTERVAL '${PATROL_TIMING.completedGraceMinutes} minutes'
+          WHEN NOW() > $16::timestamptz + INTERVAL '${PATROL_TIMING.completedGraceMinutes} minutes'
             THEN 'completed_late'
           ELSE 'completed'
         END,
         false,
         $11,$12,$13,$14,$15
-      )
+      FROM guard_sessions gs
+      JOIN sites s ON s.id = gs.site_id AND s.company_id = $19 AND s.status = 'active'
+      JOIN companies c ON c.id = s.company_id AND c.status IN ('active', 'pilot')
+      JOIN guards g ON g.id = gs.guard_id AND g.site_id = s.id AND g.access_mode = 'standard'
+      JOIN patrol_points pp ON pp.id = $2 AND pp.site_id = s.id AND pp.active AND pp.qr_token::text = $5
+      WHERE gs.id = $4 AND gs.guard_id = $3 AND gs.site_id = $1 AND gs.logout_time IS NULL
+        AND ${shiftAccessOpen("gs")}
+        AND NOW() >= $17::timestamptz AND NOW() < $18::timestamptz
+        AND (CASE WHEN $12::text = 'random' THEN EXISTS (
+          SELECT 1 FROM random_patrol_occurrences rpo
+          JOIN random_patrol_days rpd ON rpd.id = rpo.random_patrol_day_id
+          WHERE rpo.id = $13 AND rpo.company_id = c.id AND rpo.site_id = s.id
+            AND rpo.patrol_point_id = pp.id AND rpo.scheduled_at = $9::timestamp
+            AND rpd.company_id = c.id AND rpd.site_id = s.id AND rpd.patrol_point_id = pp.id
+        ) ELSE EXISTS (
+          SELECT 1 FROM patrol_schedules ps
+          WHERE ps.id = $11 AND ps.site_id = s.id AND ps.patrol_point_id = pp.id
+            AND ps.active AND ps.schedule_type = $12
+        ) END)
       RETURNING *
+      ), closed_manual AS (
+        UPDATE patrol_schedules ps SET active = false, manual_status = 'completed'
+        FROM recorded
+        WHERE recorded.schedule_type = 'manual' AND ps.id = recorded.schedule_id
+          AND ps.site_id = recorded.site_id AND ps.patrol_point_id = recorded.point_id
+        RETURNING ps.id
+      )
+      SELECT * FROM recorded
       `,
       [
         patrol.site_id,
@@ -11508,40 +10847,51 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
         patrol.schedule_type === "random" ? normalizedScheduleId : null,
         scanWindow.scan_available_from,
         scanWindow.scan_available_until,
-        companyTimezone,
+        scanWindow.scheduled_instant,
+        scanWindow.opens_at,
+        scanWindow.closes_at,
+        companyId,
       ]
     );
 
-    if (patrol.schedule_type === "manual") {
-      await pool.query(
-        `
-        UPDATE patrol_schedules
-        SET
-          active = false,
-          manual_status = 'completed'
-        WHERE id = $1
-          AND schedule_type = 'manual'
-        `,
-        [normalizedScheduleId]
+    if (insertResult.rows.length === 0) {
+      // A concurrent Extra scan can have closed the schedule between the
+      // eligibility read and the insert. Report that completion if it exists.
+      const duplicate = await pool.query(
+        `SELECT pl.id FROM patrol_logs pl
+         WHERE pl.site_id = $1 AND pl.point_id = $2
+           AND ${matchesPatrolCompletion("pl", "$3::text", "$4::bigint", "$5::timestamp")}
+         LIMIT 1`,
+        [siteId, patrol.point_id, patrol.schedule_type, normalizedScheduleId, scanWindow.scheduled_at]
       );
+      if (duplicate.rows.length) {
+        return res.status(409).json({
+          status: "error", code: "PATROL_ALREADY_COMPLETED", occurrence_id: scanWindow.occurrence_id,
+          message: "The selected patrol has already been completed.", patrol_log_id: duplicate.rows[0].id,
+        });
+      }
+      return res.status(409).json({
+        status: "error", code: "PATROL_SCAN_WINDOW_CLOSED",
+        message: "The selected patrol scan window has closed.", scan_enabled: false,
+      });
     }
 
     res.json({
       status: "ok",
       message: "Patrol completed successfully",
+      occurrence_id: scanWindow.occurrence_id,
       patrol: insertResult.rows[0],
       checkpoint: {
         id: patrol.point_id,
         name: patrol.point_name,
       },
       scan_window: {
-        scheduled_at: scanWindow.scheduled_at,
-        scan_available_from: scanWindow.scan_available_from,
-        scan_available_until: scanWindow.scan_available_until,
+        scheduled_at: scanWindow.scheduled_at_display,
+        scan_available_from: scanWindow.opens_at_display,
+        scan_available_until: scanWindow.closes_at_display,
       },
     });
   } catch (err) {
-    console.error("Patrol scan error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
 
     if (
       err.code === "23505" &&
@@ -11549,10 +10899,13 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
     ) {
       return res.status(409).json({
         status: "error",
-        message: "This patrol has already been completed",
+        code: "PATROL_ALREADY_COMPLETED",
+        occurrence_id: resolvedOccurrenceId,
+        message: "The selected patrol has already been completed.",
       });
     }
 
+    console.error("Patrol scan error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
     res.status(500).json({
       status: "error",
       message: "Failed to complete patrol scan",
@@ -12311,324 +11664,34 @@ app.get(
 
 app.get("/patrols/sites", requireAuth, async (req, res) => {
   try {
-    const tenantBypass = false;
-
-    const result = await pool.query(`
-      WITH site_summary AS (
-        SELECT
-          s.id AS site_id,
-          s.site_code,
-          s.name AS site_name,
-          s.location AS site_location,
-          s.status AS site_status,
-
-          COUNT(DISTINCT pp.id) FILTER (WHERE pp.active = true)::int AS active_points,
-
-          COUNT(DISTINCT pp.id) FILTER (
-            WHERE pp.qr_token IS NOT NULL
-              AND pp.active = true
-          )::int AS generated_qrs
-
-        FROM sites s
-
-        LEFT JOIN patrol_points pp
-          ON pp.site_id = s.id
-
-        WHERE s.status <> 'archived' AND s.company_id = $2
-        GROUP BY
-          s.id,
-          s.site_code,
-          s.name,
-          s.location,
-          s.status
-      ),
-
-            last_patrol_details AS (
-        SELECT DISTINCT ON (pl.site_id)
-          pl.site_id,
-          pl.id AS last_patrol_id,
-          pl.patrol_time AS last_patrol,
-          pp.point_name AS last_patrol_point,
-          g.full_name AS last_patrol_guard,
-          pl.accuracy AS last_patrol_accuracy,
-pl.latitude AS last_patrol_latitude,
-pl.longitude AS last_patrol_longitude
-        FROM patrol_logs pl
-        JOIN site_summary summary ON summary.site_id = pl.site_id
-
-        LEFT JOIN patrol_points pp
-          ON pp.id = pl.point_id
-
-        LEFT JOIN guards g
-          ON g.id = pl.guard_id
-
-        WHERE pl.patrol_time IS NOT NULL
-        ORDER BY pl.site_id, pl.patrol_time DESC, pl.id DESC
-      ),
-
-      recurring_next AS (
-  SELECT
-    ps.site_id,
-    ps.patrol_point_id AS point_id,
-    pp.point_name,
-    'recurring' AS schedule_type,
-    COALESCE(c.timezone, 'Europe/Athens') AS timezone,
-    gs.expected_slot AS scheduled_at
-  FROM patrol_schedules ps
-
-  LEFT JOIN patrol_points pp
-    ON pp.id = ps.patrol_point_id
-  INNER JOIN sites schedule_site ON schedule_site.id = ps.site_id
-  INNER JOIN companies c ON c.id = schedule_site.company_id
-
-  CROSS JOIN LATERAL (
-  SELECT
-    (
-      (ps.created_at AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))::date
-      + ps.start_time
-    ) AS anchor_time,
-
-    (NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))::date AS day_start,
-
-    (
-      (NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))::date
-      + INTERVAL '1 day'
-    ) AS day_end
-) w
-
-CROSS JOIN LATERAL generate_series(
-  w.anchor_time,
-  w.anchor_time + INTERVAL '365 days',
-  (ps.interval_hours || ' hours')::interval
-) AS gs(expected_slot)
-
-  WHERE ps.schedule_type = 'recurring'
-    AND ps.active = true
-    AND schedule_site.status <> 'archived' AND schedule_site.company_id=$2
-    AND pp.active = true
-    AND ps.start_time IS NOT NULL
-    AND ps.interval_hours IS NOT NULL
-    AND is_company_operational_at(
-      c.id,
-      gs.expected_slot,
-      COALESCE(c.timezone, 'Europe/Athens')
-    )
-    AND gs.expected_slot >= w.day_start
-AND gs.expected_slot < w.day_end
-),
-
-      manual_next AS (
-        SELECT
-          ps.site_id,
-          ps.patrol_point_id AS point_id,
-          pp.point_name,
-          'manual' AS schedule_type,
-          COALESCE(c.timezone, 'Europe/Athens') AS timezone,
-          (ps.scheduled_date::timestamp + ps.scheduled_time) AS scheduled_at
-        FROM patrol_schedules ps
-
-        LEFT JOIN patrol_points pp
-          ON pp.id = ps.patrol_point_id
-        INNER JOIN sites schedule_site ON schedule_site.id = ps.site_id
-        INNER JOIN companies c ON c.id = schedule_site.company_id
-
-        WHERE ps.schedule_type = 'manual'
-          AND is_company_operational_at(
-            c.id,
-            ps.scheduled_date + ps.scheduled_time,
-            COALESCE(c.timezone, 'Europe/Athens')
-          )
-  AND ps.active = true
-    AND schedule_site.status <> 'archived' AND schedule_site.company_id=$2
-  AND ps.scheduled_date =
-      (NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))::date
-      ),
-
-      random_next AS (
-        SELECT
-          rpo.site_id,
-          rpo.patrol_point_id AS point_id,
-          pp.point_name,
-          'random' AS schedule_type,
-          rpd.timezone,
-          rpo.scheduled_at
-        FROM random_patrol_occurrences rpo
-        INNER JOIN random_patrol_days rpd ON rpd.id = rpo.random_patrol_day_id
-        INNER JOIN patrol_points pp ON pp.id = rpo.patrol_point_id AND pp.active = TRUE
-        WHERE EXISTS(SELECT 1 FROM sites rs WHERE rs.id=rpo.site_id AND rs.company_id=$2 AND rs.status <> 'archived')
-          AND rpd.local_date = (NOW() AT TIME ZONE rpd.timezone)::date
-          AND is_company_operational_at(
-            rpo.company_id,
-            rpo.scheduled_at,
-            rpd.timezone
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM patrol_logs pl WHERE pl.random_occurrence_id = rpo.id
-          )
-      ),
-
-      upcoming AS (
-        SELECT * FROM recurring_next
-        WHERE scheduled_at IS NOT NULL
-
-        UNION ALL
-
-        SELECT * FROM manual_next
-        WHERE scheduled_at IS NOT NULL
-
-        UNION ALL
-
-        SELECT * FROM random_next
-        WHERE scheduled_at IS NOT NULL
-      ),
-
-      site_next AS (
-  SELECT DISTINCT ON (site_id)
-    site_id,
-    point_id AS next_patrol_point_id,
-    point_name AS next_patrol_point,
-    schedule_type AS next_patrol_type,
-    timezone AS next_timezone,
-    scheduled_at AS next_patrol
-  FROM upcoming
-  WHERE
-  scheduled_at >= (NOW() AT TIME ZONE timezone)
-  ORDER BY site_id, scheduled_at ASC
-),
-
-      upcoming_json AS (
-  SELECT
-    u.site_id,
-    json_agg(
-      json_build_object(
-        'point_id', u.point_id,
-        'point_name', u.point_name,
-        'schedule_type', u.schedule_type,
-        'scheduled_at',
-          to_char(
-            (u.scheduled_at AT TIME ZONE u.timezone) AT TIME ZONE 'UTC',
-            'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
-          ),
-        'status',
-  CASE
-  WHEN u.scheduled_at + INTERVAL '2 hours' <= (NOW() AT TIME ZONE u.timezone)
-    THEN 'missed'
-
-  WHEN u.scheduled_at < (NOW() AT TIME ZONE u.timezone)
-    THEN 'overdue'
-
-  WHEN u.scheduled_at <= (NOW() AT TIME ZONE u.timezone) + INTERVAL '5 minutes'
-    THEN 'due_soon'
-
-  ELSE 'scheduled'
-END,
-        'assigned_guard', gs_guard.full_name,
-        'guard_session_login', gs.login_time,
-        'shift_label', '24/7 Coverage'
-      )
-      ORDER BY u.scheduled_at ASC
-    ) AS upcoming_patrols
-  FROM (
-    SELECT *
-    FROM upcoming
-    ORDER BY scheduled_at ASC
-  ) u
-
-  LEFT JOIN LATERAL (
-    SELECT
-      gs.guard_id,
-      gs.login_time
-    FROM guard_sessions gs
-    WHERE gs.site_id = u.site_id
-      AND gs.login_time <= u.scheduled_at
-      AND (
-        gs.logout_time IS NULL
-        OR gs.logout_time >= u.scheduled_at
-      )
-        AND EXISTS (
-  SELECT 1
-  FROM guards operational_guard
-  WHERE operational_guard.id = gs.guard_id
-    AND operational_guard.access_mode = 'standard'
-)
-    ORDER BY gs.login_time DESC
-    LIMIT 1
-  ) gs ON true
-
-  LEFT JOIN guards gs_guard
-    ON gs_guard.id = gs.guard_id
-
-  GROUP BY u.site_id
-)
-
-            SELECT
-        ss.*,
-        lpd.last_patrol_id,
-        lpd.last_patrol,
-        lpd.last_patrol_point,
-        lpd.last_patrol_guard,
-        lpd.last_patrol_accuracy,
-        lpd.last_patrol_latitude,
-        lpd.last_patrol_longitude,
-        CASE
-  WHEN sn.next_patrol IS NULL THEN NULL
-  ELSE to_char(
-    (sn.next_patrol AT TIME ZONE sn.next_timezone) AT TIME ZONE 'UTC',
-    'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
-  )
-END AS next_patrol,
-sn.next_patrol_point_id,
-sn.next_patrol_point,
-sn.next_patrol_type,
-
-        CASE
-  WHEN sn.next_patrol IS NULL THEN 'not_scheduled'
-  WHEN sn.next_patrol + INTERVAL '2 hours' <= (NOW() AT TIME ZONE sn.next_timezone) THEN 'missed'
-WHEN sn.next_patrol < (NOW() AT TIME ZONE sn.next_timezone) THEN 'overdue'
-WHEN sn.next_patrol <= (NOW() AT TIME ZONE sn.next_timezone) + INTERVAL '5 minutes' THEN 'due_soon'
-  ELSE 'scheduled'
-END AS patrol_status,
-
-        COALESCE(uj.upcoming_patrols, '[]'::json) AS upcoming_patrols
-
-            FROM site_summary ss
-
-      LEFT JOIN last_patrol_details lpd
-        ON lpd.site_id = ss.site_id
-
-      LEFT JOIN site_next sn
-        ON sn.site_id = ss.site_id
-
-      LEFT JOIN upcoming_json uj
-        ON uj.site_id = ss.site_id
-
-      WHERE
-  ss.active_points > 0
-  AND ($1::boolean IS FALSE AND EXISTS (
-    SELECT 1
-    FROM sites s
-    WHERE s.id = ss.site_id
-      AND s.company_id = $2
-  ))
-
-            ORDER BY ss.site_id ASC
-    `, [tenantBypass, req.auth.effective_company_id]);
-
+    const companyId = req.auth.effective_company_id;
+    const { rows } = await pool.query(PATROL_SITES_SQL, [companyId, null, null, null, null, null]);
+    const completedById = new Map((await attachCorrectionsToRows(
+      pool, rows.flatMap(site => site.completed_patrols),
+      row => `patrol-log-${row.id}`, row => row.display_status.toUpperCase()
+    )).map(row => [row.id, row]));
+    const archived = await pool.query(
+      `SELECT s.id AS site_id, s.site_code, s.name AS site_name, s.location AS site_location,
+        s.status AS site_status, COALESCE(NULLIF(c.timezone, ''), 'Europe/Athens') AS timezone,
+        COALESCE((SELECT json_agg(json_build_object('point_id', pp.id, 'point_name', pp.point_name)
+          ORDER BY pp.point_name, pp.id) FROM patrol_points pp WHERE pp.site_id = s.id), '[]'::json) AS patrol_points
+       FROM sites s JOIN companies c ON c.id = s.company_id
+       WHERE s.company_id = $1 AND s.status = 'archived' ORDER BY s.id`,
+      [companyId]
+    );
     res.json({
       status: "ok",
-      sites: result.rows,
+      sites: rows.map(site => ({
+        ...site,
+        completed_patrols: site.completed_patrols.map(row => completedById.get(row.id)),
+      })),
       scan_location_enabled: patrolScanLocation.enabled,
-      archived_history_sites: (await pool.query(`SELECT id AS site_id,site_code,name AS site_name,location AS site_location,status AS site_status
-        FROM sites WHERE company_id=$1 AND status='archived' ORDER BY id`,[req.auth.effective_company_id])).rows,
+      archived_history_sites: archived.rows,
     });
   } catch (err) {
-    console.error("Patrol sites load error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
-
-    res.status(500).json({
-      status: "error",
-      message: "Failed to load patrol sites",
-      detail: "The request could not be completed.",
-    });
+    console.error("Patrol sites load error:", { code: /^[0-9A-Z]{5}$/.test(err?.code || '') ? err.code : 'INTERNAL' });
+    res.status(500).json({ status: "error", message: "Failed to load patrol sites",
+      detail: "The request could not be completed." });
   }
 });
 
@@ -13042,305 +12105,10 @@ app.get("/patrols/missed-history", requireAuth, async (req, res) => {
 
     const tenantBypass = false;
 
-    const result = await pool.query(
-      `
-      WITH recurring_missed AS (
-  SELECT
-    CONCAT(
-      'recurring-missed-',
-      ps.id,
-      '-',
-      EXTRACT(EPOCH FROM gs.expected_slot)
-    ) AS id,
-
-    ps.site_id,
-    s.name AS site_name,
-    s.location AS site_location,
-
-    ps.patrol_point_id AS point_id,
-    pp.point_name,
-
-    gs.expected_slot AS scheduled_at,
-
-    'recurring' AS schedule_type,
-    'missed' AS status,
-    shift_owner.guard_name,
-    shift_owner.guard_session_id,
-    shift_owner.scheduled_shift_start,
-    shift_owner.scheduled_shift_end,
-    CASE
-      WHEN shift_owner.scheduled_shift_end IS NOT NULL
-        AND shift_owner.scheduled_shift_end
-          < gs.expected_slot + INTERVAL '2 hours'
-        THEN 'shift_end'
-      ELSE NULL::text
-    END AS missed_reason
-
-  FROM patrol_schedules ps
-
-  INNER JOIN patrol_points pp
-    ON pp.id = ps.patrol_point_id
-    AND pp.active = true
-
-  INNER JOIN sites s
-    ON s.id = ps.site_id
-
-  INNER JOIN companies c
-    ON c.id = s.company_id
-
-  CROSS JOIN LATERAL (
-    SELECT
-      (
-        (
-          ps.created_at AT TIME ZONE
-            COALESCE(c.timezone, 'Europe/Athens')
-        )::date
-        + ps.start_time
-      ) AS anchor_time
-  ) anchor
-
-  CROSS JOIN LATERAL generate_series(
-    anchor.anchor_time,
-    NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'),
-    (ps.interval_hours || ' hours')::interval
-  ) AS gs(expected_slot)
-
-  LEFT JOIN LATERAL (
-    SELECT
-      guard_session.id AS guard_session_id,
-      guard_session.scheduled_shift_start,
-      guard_session.scheduled_shift_end,
-      guard.full_name AS guard_name
-    FROM guard_sessions guard_session
-    INNER JOIN guards guard
-      ON guard.id = guard_session.guard_id
-      AND guard.access_mode = 'standard'
-    WHERE guard_session.site_id = ps.site_id
-      AND guard_session.scheduled_shift_start IS NOT NULL
-      AND guard_session.scheduled_shift_end IS NOT NULL
-      AND guard_session.scheduled_shift_end
-        > guard_session.scheduled_shift_start
-      AND gs.expected_slot >= guard_session.scheduled_shift_start
-      AND gs.expected_slot < guard_session.scheduled_shift_end
-    ORDER BY guard_session.login_time DESC, guard_session.id DESC
-    LIMIT 1
-  ) shift_owner ON true
-
-  WHERE ps.schedule_type = 'recurring'
-    AND ps.active = true
-    AND ps.start_time IS NOT NULL
-    AND ps.interval_hours IS NOT NULL
-    AND is_company_operational_at(
-      c.id,
-      gs.expected_slot,
-      COALESCE(c.timezone, 'Europe/Athens')
-    )
-
-    AND CASE
-      WHEN shift_owner.scheduled_shift_end IS NOT NULL
-        THEN LEAST(
-          gs.expected_slot + INTERVAL '2 hours',
-          shift_owner.scheduled_shift_end
-        )
-      ELSE gs.expected_slot + INTERVAL '2 hours'
-    END <= (NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))
-
-    AND NOT EXISTS (
-      SELECT 1
-      FROM patrol_logs pl
-      WHERE pl.schedule_id = ps.id
-        AND COALESCE(pl.schedule_type, 'recurring') = 'recurring'
-        AND pl.scheduled_at = gs.expected_slot
-    )
-),
-      manual_missed AS (
-        SELECT
-          CONCAT('manual-missed-', ps.id) AS id,
-          ps.site_id,
-          s.name AS site_name,
-          s.location AS site_location,
-          ps.patrol_point_id AS point_id,
-          pp.point_name,
-          (ps.scheduled_date + ps.scheduled_time) AS scheduled_at,
-          'manual' AS schedule_type,
-          'missed' AS status,
-          shift_owner.guard_name,
-          shift_owner.guard_session_id,
-          shift_owner.scheduled_shift_start,
-          shift_owner.scheduled_shift_end,
-          CASE
-            WHEN shift_owner.scheduled_shift_end IS NOT NULL
-              AND shift_owner.scheduled_shift_end
-                < (ps.scheduled_date + ps.scheduled_time + INTERVAL '2 hours')
-              THEN 'shift_end'
-            ELSE NULL::text
-          END AS missed_reason
-        FROM patrol_schedules ps
-        LEFT JOIN sites s
-          ON s.id = ps.site_id
-
-        LEFT JOIN companies c
-          ON c.id = s.company_id
-        LEFT JOIN patrol_points pp
-          ON pp.id = ps.patrol_point_id
-        LEFT JOIN LATERAL (
-          SELECT
-            guard_session.id AS guard_session_id,
-            guard_session.scheduled_shift_start,
-            guard_session.scheduled_shift_end,
-            guard.full_name AS guard_name
-          FROM guard_sessions guard_session
-          INNER JOIN guards guard
-            ON guard.id = guard_session.guard_id
-            AND guard.access_mode = 'standard'
-          WHERE guard_session.site_id = ps.site_id
-            AND guard_session.scheduled_shift_start IS NOT NULL
-            AND guard_session.scheduled_shift_end IS NOT NULL
-            AND guard_session.scheduled_shift_end
-              > guard_session.scheduled_shift_start
-            AND (ps.scheduled_date + ps.scheduled_time)
-              >= guard_session.scheduled_shift_start
-            AND (ps.scheduled_date + ps.scheduled_time)
-              < guard_session.scheduled_shift_end
-          ORDER BY guard_session.login_time DESC, guard_session.id DESC
-          LIMIT 1
-        ) shift_owner ON true
-        WHERE ps.schedule_type = 'manual'
-          AND is_company_operational_at(
-            c.id,
-            ps.scheduled_date + ps.scheduled_time,
-            COALESCE(c.timezone, 'Europe/Athens')
-          )
-          AND CASE
-            WHEN shift_owner.scheduled_shift_end IS NOT NULL
-              THEN LEAST(
-                ps.scheduled_date + ps.scheduled_time + INTERVAL '2 hours',
-                shift_owner.scheduled_shift_end
-              )
-            ELSE ps.scheduled_date + ps.scheduled_time + INTERVAL '2 hours'
-          END <= (
-            NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens')
-          )
-          AND NOT EXISTS (
-            SELECT 1
-            FROM patrol_logs pl
-            WHERE pl.schedule_id = ps.id
-              AND COALESCE(pl.schedule_type, 'manual') = 'manual'
-          )
-      ),
-      random_missed AS (
-        SELECT
-          CONCAT('random-missed-', rpo.id) AS id,
-          rpo.site_id,
-          s.name AS site_name,
-          s.location AS site_location,
-          rpo.patrol_point_id AS point_id,
-          pp.point_name,
-          rpo.scheduled_at,
-          'random' AS schedule_type,
-          'missed' AS status,
-          shift_owner.guard_name,
-          shift_owner.guard_session_id,
-          shift_owner.scheduled_shift_start,
-          shift_owner.scheduled_shift_end,
-          CASE
-            WHEN shift_owner.scheduled_shift_end IS NOT NULL
-              AND shift_owner.scheduled_shift_end
-                < rpo.scheduled_at + INTERVAL '2 hours'
-              THEN 'shift_end'
-            ELSE NULL::text
-          END AS missed_reason
-        FROM random_patrol_occurrences rpo
-        INNER JOIN random_patrol_days rpd ON rpd.id = rpo.random_patrol_day_id
-        INNER JOIN sites s ON s.id = rpo.site_id AND s.company_id = rpo.company_id
-        INNER JOIN patrol_points pp ON pp.id = rpo.patrol_point_id
-        LEFT JOIN LATERAL (
-          SELECT
-            guard_session.id AS guard_session_id,
-            guard_session.scheduled_shift_start,
-            guard_session.scheduled_shift_end,
-            guard.full_name AS guard_name
-          FROM guard_sessions guard_session
-          INNER JOIN guards guard
-            ON guard.id = guard_session.guard_id
-            AND guard.access_mode = 'standard'
-          WHERE guard_session.site_id = rpo.site_id
-            AND guard_session.scheduled_shift_start IS NOT NULL
-            AND guard_session.scheduled_shift_end IS NOT NULL
-            AND guard_session.scheduled_shift_end
-              > guard_session.scheduled_shift_start
-            AND rpo.scheduled_at >= guard_session.scheduled_shift_start
-            AND rpo.scheduled_at < guard_session.scheduled_shift_end
-          ORDER BY guard_session.login_time DESC, guard_session.id DESC
-          LIMIT 1
-        ) shift_owner ON true
-        WHERE CASE
-          WHEN shift_owner.scheduled_shift_end IS NOT NULL
-            THEN LEAST(
-              rpo.scheduled_at + INTERVAL '2 hours',
-              shift_owner.scheduled_shift_end
-            )
-          ELSE rpo.scheduled_at + INTERVAL '2 hours'
-        END <= (NOW() AT TIME ZONE rpd.timezone)
-          AND is_company_operational_at(
-            rpo.company_id,
-            rpo.scheduled_at,
-            rpd.timezone
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM patrol_logs pl WHERE pl.random_occurrence_id = rpo.id
-          )
-      ),
-      combined AS (
-        SELECT * FROM recurring_missed
-        UNION ALL
-        SELECT * FROM manual_missed
-        UNION ALL
-        SELECT * FROM random_missed
-      )
-      SELECT
-  combined.*,
-  to_char(
-    combined.scheduled_at,
-    'YYYY-MM-DD"T"HH24:MI:SS.MS'
-  ) AS scheduled_at_display
-FROM combined
-            WHERE ($1::int IS NULL OR site_id = $1::int)
-        AND ($2::int IS NULL OR point_id = $2::int)
-        AND (
-          $6::boolean IS FALSE
-          AND EXISTS (
-            SELECT 1
-            FROM sites tenant_site
-            WHERE tenant_site.id = combined.site_id
-              AND tenant_site.company_id = $7
-          )
-        )
-        AND (
-  $3::date IS NULL
-  OR (scheduled_at AT TIME ZONE 'Europe/Athens')::date >= $3::date
-)
-AND (
-  $4::date IS NULL
-  OR (scheduled_at AT TIME ZONE 'Europe/Athens')::date <= $4::date
-)
-        AND (
-          $5::text = 'all'
-          OR schedule_type = $5::text
-        )
-      ORDER BY combined.scheduled_at DESC
-      LIMIT 300
-      `,
-      [
-  site_id ? Number(site_id) : null,
-  point_id ? Number(point_id) : null,
-  from || null,
-  to || null,
-  type || "all",
-  tenantBypass,
-  req.auth.effective_company_id,
-]
-    );
+    const result = await pool.query(MISSED_PATROLS_SQL, [
+      req.auth.effective_company_id, site_id ? Number(site_id) : null,
+      point_id ? Number(point_id) : null, from || null, to || null, null, type || "all",
+    ]);
 
     const siteIds = [
   ...new Set(result.rows.map((row) => row.site_id).filter(Boolean)),
@@ -13467,6 +12235,7 @@ if (!historyResponse.ok) {
     const manualMissed = history.filter(
       (item) => item.schedule_type === "manual"
     ).length;
+    const randomMissed = history.filter(item => item.schedule_type === "random").length;
 
     const siteName = history[0]?.site_name || "Selected Site";
     const siteLocation = history[0]?.site_location || "-";
@@ -13478,16 +12247,12 @@ if (!historyResponse.ok) {
         (item) => `
           <tr>
             <td>${escapeHtml(
-              formatReportTime(item.scheduled_at_display)
+              formatReportTime(item.scheduled_at_utc || item.scheduled_at_display, item.timezone || companyTimezone)
             )}</td>
             <td>${escapeHtml(item.site_name)}</td>
             <td>${escapeHtml(item.point_name)}</td>
             <td>${escapeHtml(
-              item.schedule_type === "manual"
-                ? "Manual Patrol"
-                : item.schedule_type === "random"
-                ? "Random Patrol"
-                : "Routine Patrol"
+              PATROL_TYPE_LABELS[item.schedule_type] || "-"
             )}</td>
             <td>
   <strong>Guard:</strong> ${escapeHtml(item.guard_name || "-")}<br/>
@@ -13658,11 +12423,7 @@ if (!historyResponse.ok) {
             <div class="summary-item">
               <span class="label">Patrol Type</span>
               <span class="value">${escapeHtml(
-  type === "manual"
-    ? "Manual Patrols"
-    : type === "recurring"
-    ? "Routine Patrols"
-    : "All Patrols"
+  PATROL_TYPE_LABELS[type] || "All Patrols"
 )}</span>
             </div>
 
@@ -13677,8 +12438,12 @@ if (!historyResponse.ok) {
             </div>
 
             <div class="summary-item">
-              <span class="label">Manual Missed</span>
+              <span class="label">Extra Missed</span>
               <span class="value">${escapeHtml(manualMissed)}</span>
+            </div>
+            <div class="summary-item">
+              <span class="label">Random Missed</span>
+              <span class="value">${escapeHtml(randomMissed)}</span>
             </div>
           </div>
 
@@ -13882,24 +12647,13 @@ app.get(
           ps.scheduled_date,
           ps.scheduled_time,
           (ps.scheduled_date::timestamp + ps.scheduled_time) AS scheduled_at,
-          CASE
-            WHEN shift_owner.scheduled_shift_end IS NOT NULL
-              THEN LEAST(
-                ps.scheduled_date::timestamp + ps.scheduled_time + INTERVAL '2 hours',
-                shift_owner.scheduled_shift_end
-              )
-            ELSE ps.scheduled_date::timestamp + ps.scheduled_time + INTERVAL '2 hours'
-          END AS missed_at,
+          ${scanClosesAt("patrol_clock.scheduled_instant", "shift_owner.shift_end_at")} AS missed_at,
           shift_owner.guard_session_id,
           shift_owner.scheduled_shift_start,
           shift_owner.scheduled_shift_end,
-          CASE
-            WHEN shift_owner.scheduled_shift_end IS NOT NULL
-              AND shift_owner.scheduled_shift_end
-                < ps.scheduled_date::timestamp + ps.scheduled_time + INTERVAL '2 hours'
-              THEN 'shift_end'
-            ELSE NULL::text
-          END AS missed_reason,
+          CASE WHEN shift_owner.shift_end_at <
+            patrol_clock.scheduled_instant + INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes'
+            THEN 'shift_end' END AS missed_reason,
 
           ps.reminder_minutes_before,
           ps.active,
@@ -13931,24 +12685,20 @@ app.get(
         LEFT JOIN patrol_points pp
           ON pp.id = ps.patrol_point_id
 
+        CROSS JOIN LATERAL (
+          SELECT (ps.scheduled_date + ps.scheduled_time)
+            AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens') AS scheduled_instant
+        ) patrol_clock
         LEFT JOIN LATERAL (
-          SELECT
-            guard_session.id AS guard_session_id,
-            guard_session.scheduled_shift_start,
-            guard_session.scheduled_shift_end
+          SELECT guard_session.id AS guard_session_id,
+            guard_session.scheduled_shift_start, guard_session.scheduled_shift_end,
+            ${shiftInstant("guard_session", "end")} AS shift_end_at
           FROM guard_sessions guard_session
           INNER JOIN guards guard
-            ON guard.id = guard_session.guard_id
-            AND guard.access_mode = 'standard'
+            ON guard.id = guard_session.guard_id AND guard.access_mode = 'standard'
           WHERE guard_session.site_id = ps.site_id
-            AND guard_session.scheduled_shift_start IS NOT NULL
-            AND guard_session.scheduled_shift_end IS NOT NULL
-            AND guard_session.scheduled_shift_end
-              > guard_session.scheduled_shift_start
-            AND (ps.scheduled_date::timestamp + ps.scheduled_time)
-              >= guard_session.scheduled_shift_start
-            AND (ps.scheduled_date::timestamp + ps.scheduled_time)
-              < guard_session.scheduled_shift_end
+            AND patrol_clock.scheduled_instant >= ${shiftInstant("guard_session", "start")}
+            AND patrol_clock.scheduled_instant < ${shiftInstant("guard_session", "end")}
           ORDER BY guard_session.login_time DESC, guard_session.id DESC
           LIMIT 1
         ) shift_owner ON true
@@ -14001,12 +12751,11 @@ app.get(
             THEN 'completed_late'
 
           WHEN patrol_log_id IS NULL
-            AND (NOW() AT TIME ZONE company_timezone)
-              < missed_at
+            AND NOW() < missed_at
             THEN 'pending'
 
           WHEN patrol_log_id IS NULL
-            AND (NOW() AT TIME ZONE company_timezone)
+            AND NOW()
               >= missed_at
             THEN 'missed'
 
@@ -14183,89 +12932,10 @@ app.get(
         });
       }
 
-      const result = await pool.query(
-        `
-        SELECT
-          pl.id,
-          pl.site_id,
-          s.name AS site_name,
-          s.location AS site_location,
-
-          pl.point_id,
-          pp.point_name,
-
-          pl.guard_id,
-          g.full_name AS guard_name,
-
-          pl.patrol_time,
-          pl.scheduled_at,
-          pl.delay_minutes,
-          pl.completion_status,
-          pl.was_missed,
-          COALESCE(pl.schedule_type, 'recurring') AS schedule_type,
-
-          pl.latitude,
-          pl.longitude,
-          pl.accuracy
-
-        FROM patrol_logs pl
-
-        INNER JOIN sites s
-          ON s.id = pl.site_id
-
-        INNER JOIN companies c
-          ON c.id = s.company_id
-
-        LEFT JOIN patrol_points pp
-          ON pp.id = pl.point_id
-          AND pp.site_id = pl.site_id
-
-        LEFT JOIN guards g
-          ON g.id = pl.guard_id
-          AND g.site_id = pl.site_id
-
-        WHERE (
-          $1::boolean IS FALSE
-          AND s.company_id = $2
-        )
-
-          AND is_company_operational_at(
-            s.company_id,
-            pl.scheduled_at,
-            COALESCE(c.timezone, 'Europe/Athens')
-          )
-
-          AND ($3::int IS NULL OR pl.site_id = $3::int)
-          AND ($4::int IS NULL OR pl.point_id = $4::int)
-
-          AND (
-            $5::date IS NULL
-            OR (pl.patrol_time AT TIME ZONE 'Europe/Athens')::date >= $5::date
-          )
-
-          AND (
-            $6::date IS NULL
-            OR (pl.patrol_time AT TIME ZONE 'Europe/Athens')::date <= $6::date
-          )
-
-          AND (
-            $7::text = 'all'
-            OR COALESCE(pl.schedule_type, 'recurring') = $7::text
-          )
-
-        ORDER BY pl.patrol_time DESC
-        LIMIT 300
-        `,
-        [
-          tenantBypass,
-          req.auth.effective_company_id,
-          parsedSiteId,
-          parsedPointId,
-          from || null,
-          to || null,
-          type || "all",
-        ]
-      );
+      const result = await pool.query(COMPLETED_PATROLS_SQL, [
+        req.auth.effective_company_id, parsedSiteId, parsedPointId, from || null, to || null,
+        null, type || "all", status || "all",
+      ]);
 
       const siteIds = [
         ...new Set(
@@ -14308,47 +12978,17 @@ app.get(
         pool,
         result.rows,
         (row) => `patrol-log-${row.id}`,
-        (row) =>
-          row.completion_status === "completed_late" ||
-          Number(row.delay_minutes || 0) > 0
-            ? "COMPLETED_LATE"
-            : "COMPLETED"
+        row => row.display_status.toUpperCase()
       );
 
-      const historyWithShift = historyWithCorrections.map((row) => {
-        const site = sitesById[row.site_id];
-
-        let displayStatus = "completed";
-
-        if (
-          row.completion_status === "completed_late" ||
-          Number(row.delay_minutes || 0) > 0
-        ) {
-          displayStatus = "completed_late";
-        }
-
-        return {
-          ...row,
-          display_status: displayStatus,
-          shift_label: resolveShiftLabel(
-            site,
-            row.patrol_time
-          ),
-        };
-      });
-
-      let filteredHistory = historyWithShift;
-
-      if (status && status !== "all") {
-        filteredHistory = historyWithShift.filter(
-          (row) => row.display_status === status
-        );
-      }
-
-      return res.json({
-        status: "ok",
-        history: filteredHistory,
-      });
+      const history = historyWithCorrections.map(row => ({
+        ...row,
+        shift_label: resolveShiftLabel(
+          sitesById[row.site_id],
+          row.scheduled_at_display || row.completed_at_display
+        ),
+      }));
+      return res.json({ status: "ok", history });
     } catch (err) {
       console.error("Completed patrol history load error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
 
@@ -14444,18 +13084,14 @@ if (!historyResponse.ok) {
         (item) => `
           <tr>
             <td>${escapeHtml(
-              formatReportTime(
-  item.patrol_time,
-  companyTimezone
-)
+              formatReportTime(item.completed_at_utc || item.patrol_time, item.timezone || companyTimezone)
             )}</td>
+            <td>${escapeHtml(formatReportTime(item.scheduled_at_utc, item.timezone || companyTimezone) || "-")}</td>
             <td>${escapeHtml(item.site_name)}</td>
             <td>${escapeHtml(item.point_name)}</td>
             <td>${escapeHtml(item.guard_name || "-")}</td>
             <td>${escapeHtml(
-              item.schedule_type === "manual"
-                ? "Manual Patrol"
-                : "Routine Patrol"
+              PATROL_TYPE_LABELS[item.schedule_type] || "-"
             )}</td>
             <td>${escapeHtml(formatStatus(item.display_status))}</td>
             <td>${escapeHtml(
@@ -14629,11 +13265,7 @@ if (!historyResponse.ok) {
             <div class="summary-item">
               <span class="label">Patrol Type</span>
               <span class="value">${escapeHtml(
-                type === "manual"
-                  ? "Manual Patrols"
-                  : type === "recurring"
-                  ? "Routine Patrols"
-                  : "All Patrols"
+                PATROL_TYPE_LABELS[type] || "All Patrols"
               )}</span>
             </div>
 
@@ -14670,7 +13302,8 @@ if (!historyResponse.ok) {
           <table>
             <thead>
               <tr>
-                <th>Date / Time</th>
+                <th>Completed</th>
+                <th>Scheduled</th>
                 <th>Site</th>
                 <th>Patrol Point</th>
                 <th>Guard</th>
