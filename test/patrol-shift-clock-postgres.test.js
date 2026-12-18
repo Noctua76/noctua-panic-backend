@@ -213,6 +213,76 @@ test("actual check-in, guard access, coverage, QR, dashboard and reminder SQL ag
     await db("DELETE FROM scheduled_shifts WHERE id IN (91,92,93); DELETE FROM guard_sessions WHERE session_token IN ('history-london','history-athens')");
   });
 
+  await t.test("Event Logs separates Athens and London bindings on the same shift row and unions identical instants", async () => {
+    const date = "2027-01-21";
+    const { rows: [legacy] } = await db(`
+      INSERT INTO guard_sessions(guard_id,site_id,session_token,login_time,scheduled_shift_start,scheduled_shift_end,scheduled_shift_label)
+      VALUES(2,2,'mixed-legacy',$1::date+'15:00'::time,$1::date+'15:00'::time,$1::date+'23:00'::time,'15:00–23:00')
+      RETURNING id`, [date]);
+    setTime(`${date}T21:10:00Z`);
+    const modern = await checkIn(2, "mixed-london");
+    assert.equal(modern.scheduled_shift_label, "15:00–23:00");
+    await bindCoverage(101, 2, legacy, date + " 15:00", date + " 23:00");
+    await db("UPDATE scheduled_shifts SET shift_label='15:00–23:00' WHERE id=101");
+    await db(`INSERT INTO scheduled_shift_sessions(scheduled_shift_id,guard_session_id,guard_id,overlap_start)
+      VALUES(101,$1,2,$2::timestamp)`, [modern.id, date + " 21:10"]);
+    const stored = () => db(`SELECT to_jsonb(gs) AS values FROM guard_sessions gs
+      WHERE gs.session_token IN ('mixed-legacy','mixed-london') ORDER BY gs.id`);
+    const before = (await stored()).rows;
+    const expectRow = (row, start, end, status, minutes, expiry, member) => {
+      assert.equal(row.shift_start, `${date}T${start}:00.000`);
+      assert.equal(row.shift_end, `${date}T${end}:00.000`);
+      assert.equal(row.display_status, status);
+      assert.equal(row.coverage_minutes, minutes);
+      assert.equal(row.sessions.length, 1);
+      assert.equal(iso(row.sessions[0].access_expires_at), `${date}T${expiry}:00.000Z`);
+      assert.equal(row.sessions[0].guard_session_id, member);
+    };
+    setTime(`${date}T21:14:59Z`);
+    assert.equal((await guardRequest("mixed-legacy", "/guard/patrols/board")).statusCode, 200);
+    setTime(`${date}T21:15:00Z`);
+    assert.equal((await guardRequest("mixed-legacy", "/guard/patrols/board")).statusCode, 401);
+
+    setTime(`${date}T21:20:00Z`);
+    const mixed = await history(2, date);
+    assert.deepEqual(mixed.shifts.map(row => row.id), [101, 101], "Both sessions are linked to the same stored shift");
+    assert.equal(new Set(mixed.shifts.map(row => row.shift_key)).size, 2);
+    expectRow(mixed.shifts[0], "13:00", "21:00", "completed", 480, "21:15", legacy.id);
+    expectRow(mixed.shifts[1], "15:00", "23:00", "on_duty", 10, "23:15", modern.id);
+    assert.equal(mixed.shifts[1].sessions[0].login_time, date + "T21:10:00.000");
+    assert.deepEqual((await history(2)).shifts.map(row => row.shift_key), mixed.shifts.map(row => row.shift_key));
+
+    setTime(`${date}T21:15:00Z`);
+    const overlapping = await checkIn(2, "mixed-overlapping");
+    await bindCoverage(102, 2, overlapping, date + " 15:00", date + " 23:00");
+    setTime(`${date}T21:20:00Z`);
+    const consolidated = await history(2, date);
+    assert.deepEqual(consolidated.shifts.map(row => row.shift_key), mixed.shifts.map(row => row.shift_key));
+    const [closed, active] = consolidated.shifts;
+    assert.equal(closed.coverage_minutes, 480);
+    assert.equal(active.coverage_minutes, 10, "Five overlapping minutes count only once");
+    assert.deepEqual(active.sessions.map(row => row.coverage_minutes), [10, 5]);
+    assert.deepEqual(active.sessions.map(row => row.guard_session_id), [modern.id, overlapping.id]);
+
+    for (const [time, status, accessible] of [
+      ["23:00", "active", true], ["23:10", "active", true], ["23:15", "expired", false],
+    ]) {
+      setTime(`${date}T${time}:00Z`);
+      const [legacyRow, modernRow] = (await history(2, date)).shifts;
+      assert.equal(legacyRow.coverage_minutes, 480);
+      assert.equal(modernRow.coverage_minutes, 110);
+      assert.equal(modernRow.display_status, "partial_coverage");
+      assert.deepEqual(modernRow.sessions.map(row => row.session_status), [status, status]);
+      assert.equal((await guardRequest("mixed-london", "/guard/patrols/board")).statusCode, accessible ? 200 : 401);
+    }
+    assert.deepEqual((await stored()).rows, before);
+    if (process.env.AEGIS_EVENT_LOGS_MIXED_FIXTURE) {
+      fs.writeFileSync(process.env.AEGIS_EVENT_LOGS_MIXED_FIXTURE, JSON.stringify({ mixed, consolidated }));
+    }
+    await db(`DELETE FROM scheduled_shifts WHERE id IN (101,102);
+      DELETE FROM guard_sessions WHERE session_token IN ('mixed-legacy','mixed-london','mixed-overlapping')`);
+  });
+
   await t.test("Athens and London handover and the exact expiry govern API, coverage and periodic closure", async () => {
     for (const [site, delta] of [[1, 2], [2, 0]]) {
       setTime(`${day}T${14 - delta}:50:00Z`);

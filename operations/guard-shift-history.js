@@ -1,4 +1,4 @@
-const { shiftInstant, shiftAccessOpen } = require("./guard-shift-clock");
+const { shiftInstant, shiftAccessOpen, shiftAccessExpiry } = require("./guard-shift-clock");
 
 const displayTime = (instant, zone = "shift.timezone") =>
   `to_char((${instant}) AT TIME ZONE ${zone}, 'YYYY-MM-DD"T"HH24:MI:SS.MS')`;
@@ -13,35 +13,55 @@ const shiftHistorySql = `
     SELECT company.*, COALESCE($2::date, (as_of AT TIME ZONE timezone)::date) AS day
     FROM company
   ),
-  shifts AS MATERIALIZED (
+  scheduled_rows AS MATERIALIZED (
     SELECT ss.*, s.company_id, s.name AS site_name, s.location AS site_location,
-      scope.timezone, scope.as_of, bounds.starts_at, bounds.ends_at,
-      (bounds.starts_at AT TIME ZONE scope.timezone)::date::text AS shift_date
+      scope.timezone, scope.as_of, scope.day,
+      ss.scheduled_start AT TIME ZONE scope.timezone AS fallback_start,
+      ss.scheduled_end AT TIME ZONE scope.timezone AS fallback_end
     FROM scope
     JOIN sites s ON s.company_id = scope.id
     JOIN scheduled_shifts ss ON ss.site_id = s.id
-    LEFT JOIN LATERAL (
-      SELECT ${shiftInstant("gs", "start")} AS starts_at, ${shiftInstant("gs", "end")} AS ends_at
-      FROM scheduled_shift_sessions link
-      JOIN guard_sessions gs ON gs.id = link.guard_session_id AND gs.site_id = s.id
-      WHERE link.scheduled_shift_id = ss.id
-        AND gs.scheduled_shift_start = ss.scheduled_start AND gs.scheduled_shift_end = ss.scheduled_end
-        AND ${shiftInstant("gs", "end")} > ${shiftInstant("gs", "start")}
-      ORDER BY gs.id LIMIT 1
-    ) binding ON TRUE
-    CROSS JOIN LATERAL (
-      SELECT COALESCE(binding.starts_at, ss.scheduled_start AT TIME ZONE scope.timezone) AS starts_at,
-        COALESCE(binding.ends_at, ss.scheduled_end AT TIME ZONE scope.timezone) AS ends_at
-    ) bounds
     WHERE ss.scheduled_end > scope.day - 2 AND ss.scheduled_start < scope.day + 3
-      AND CASE WHEN $2::date IS NOT NULL
-        THEN (bounds.starts_at AT TIME ZONE scope.timezone)::date = scope.day
-        ELSE bounds.ends_at > (scope.day::timestamp AT TIME ZONE scope.timezone)
-          AND bounds.starts_at < ((scope.day + INTERVAL '31 hours') AT TIME ZONE scope.timezone)
-      END
+  ),
+  linked_windows AS MATERIALIZED (
+    SELECT scheduled.id AS source_id, scheduled.site_id, link.guard_session_id, link.guard_id,
+      link.overlap_start, link.overlap_end,
+      CASE WHEN ${shiftInstant("gs", "end")} > ${shiftInstant("gs", "start")}
+        THEN ${shiftInstant("gs", "start")} ELSE scheduled.fallback_start END AS starts_at,
+      CASE WHEN ${shiftInstant("gs", "end")} > ${shiftInstant("gs", "start")}
+        THEN ${shiftInstant("gs", "end")} ELSE scheduled.fallback_end END AS ends_at
+    FROM scheduled_rows scheduled
+    JOIN scheduled_shift_sessions link ON link.scheduled_shift_id = scheduled.id
+    JOIN guard_sessions gs ON gs.id = link.guard_session_id
+      AND gs.guard_id = link.guard_id AND gs.site_id = scheduled.site_id
+  ),
+  shift_candidates AS (
+    SELECT DISTINCT source_id, site_id, starts_at, ends_at, TRUE AS has_sessions
+    FROM linked_windows
+    UNION ALL
+    SELECT scheduled.id, scheduled.site_id, scheduled.fallback_start, scheduled.fallback_end, FALSE
+    FROM scheduled_rows scheduled
+    WHERE NOT EXISTS (SELECT 1 FROM linked_windows link WHERE link.source_id = scheduled.id)
+  ),
+  shifts AS MATERIALIZED (
+    SELECT DISTINCT ON (scheduled.site_id, candidate.starts_at, candidate.ends_at)
+      scheduled.*, candidate.starts_at, candidate.ends_at,
+      (candidate.starts_at AT TIME ZONE scheduled.timezone)::date::text AS shift_date,
+      scheduled.site_id || ':' ||
+        to_char(candidate.starts_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') || ':' ||
+        to_char(candidate.ends_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS shift_key
+    FROM shift_candidates candidate
+    JOIN scheduled_rows scheduled ON scheduled.id = candidate.source_id
+    WHERE CASE WHEN $2::date IS NOT NULL
+      THEN (candidate.starts_at AT TIME ZONE scheduled.timezone)::date = scheduled.day
+      ELSE candidate.ends_at > (scheduled.day::timestamp AT TIME ZONE scheduled.timezone)
+        AND candidate.starts_at < ((scheduled.day + INTERVAL '31 hours') AT TIME ZONE scheduled.timezone)
+    END
+    ORDER BY scheduled.site_id, candidate.starts_at, candidate.ends_at, candidate.has_sessions DESC, scheduled.id
   ),
   session_spans AS MATERIALIZED (
-    SELECT shift.id AS shift_id, link.guard_session_id, link.guard_id,
+    SELECT DISTINCT ON (shift.shift_key, link.guard_session_id)
+      shift.shift_key, link.guard_session_id, link.guard_id,
       COALESCE(sg.full_name, sg.username, 'Unknown Guard') AS guard_name,
       gs.login_time, gs.logout_time, events.login_at, events.logout_at,
       GREATEST(shift.starts_at, COALESCE(events.login_at,
@@ -56,10 +76,12 @@ const shiftHistorySql = `
         WHEN NOT ${shiftAccessOpen("gs", "shift.as_of")} THEN 'expired'
         ELSE 'active'
       END AS session_status,
+      ${shiftAccessExpiry("gs")} AS access_expires_at,
       gs.last_heartbeat > (shift.as_of AT TIME ZONE 'Europe/Athens') - INTERVAL '90 seconds' AS recent_heartbeat
     FROM shifts shift
-    JOIN scheduled_shift_sessions link ON link.scheduled_shift_id = shift.id
-    JOIN guard_sessions gs ON gs.id = link.guard_session_id AND gs.site_id = shift.site_id AND gs.guard_id = link.guard_id
+    JOIN linked_windows link ON link.site_id = shift.site_id
+      AND link.starts_at = shift.starts_at AND link.ends_at = shift.ends_at
+    JOIN guard_sessions gs ON gs.id = link.guard_session_id
     LEFT JOIN guards sg ON sg.id = link.guard_id
     CROSS JOIN LATERAL (
       SELECT COALESCE(gs.attendance_login_at,
@@ -67,16 +89,17 @@ const shiftHistorySql = `
         COALESCE(gs.attendance_logout_at,
           guard_ops_source_time('session', 'logout_time', to_jsonb(gs)->>'logout_time', gs.id::text)) AS logout_at
     ) events
+    ORDER BY shift.shift_key, link.guard_session_id, (link.source_id = shift.id) DESC, link.source_id
   ),
   coverage AS (
-    SELECT span.shift_id, COUNT(*) AS linked_count, MIN(span.login_at) AS first_login_at,
+    SELECT span.shift_key, COUNT(*) AS linked_count, MIN(span.login_at) AS first_login_at,
       MAX(span.logout_at) AS last_logout_at,
       BOOL_OR(span.session_status = 'active') AS access_active,
       BOOL_OR(span.session_status = 'active' AND span.recent_heartbeat) AS recently_online,
       range_agg(tstzrange(span.covers_from, span.covers_to, '[)')) FILTER (
         WHERE span.has_span AND span.covers_to > span.covers_from
       ) AS covered
-    FROM session_spans span GROUP BY span.shift_id
+    FROM session_spans span GROUP BY span.shift_key
   ),
   measures AS (
     SELECT shift.*, c.first_login_at, c.last_logout_at,
@@ -88,7 +111,7 @@ const shiftHistorySql = `
       ) AS covered_seconds,
       lower(c.covered) AS first_covered_at, upper(c.covered) AS last_covered_at,
       c.linked_count IS NULL AS legacy_summary
-    FROM shifts shift LEFT JOIN coverage c ON c.shift_id = shift.id
+    FROM shifts shift LEFT JOIN coverage c USING (shift_key)
   ),
   evaluated AS (
     SELECT m.*,
@@ -106,29 +129,37 @@ const shiftHistorySql = `
         ELSE 'partial_coverage' END AS evaluation_status
     FROM measures m
   ), response_rows AS (
-  SELECT shift.id, shift.company_id, shift.guard_id,
-    COALESCE(g.full_name, g.username, 'No Login') AS full_name, shift.site_id, shift.site_name, shift.site_location,
+  SELECT shift.id, shift.shift_key, shift.company_id,
+    COALESCE((session_details.items->-1->>'guard_id')::bigint, shift.guard_id) AS guard_id,
+    COALESCE(session_details.items->-1->>'guard_name', g.full_name, g.username, 'No Login') AS full_name, shift.site_id, shift.site_name, shift.site_location,
     shift.timezone, shift.shift_date, shift.as_of,
     shift.starts_at AS shift_start_at, shift.ends_at AS shift_end_at,
     ${displayTime("shift.starts_at")} AS shift_start, ${displayTime("shift.ends_at")} AS shift_end, shift.shift_label,
     shift.first_login_at AS check_in_at, CASE WHEN NOT shift.online THEN shift.last_logout_at END AS check_out_at,
-    COALESCE(${displayTime("shift.first_login_at")}, ${legacyTime("shift.actual_login_time")}) AS check_in_time,
+    COALESCE(${displayTime("shift.first_login_at")}, session_details.items->0->>'login_time',
+      CASE WHEN shift.legacy_summary THEN ${legacyTime("shift.actual_login_time")} END) AS check_in_time,
     CASE WHEN NOT shift.online THEN COALESCE(${displayTime("shift.last_logout_at")},
-      ${legacyTime("shift.actual_logout_time")}) END AS check_out_time,
-    shift.updated_at AS last_seen, shift.guard_session_id, shift.created_at,
+      session_details.items->-1->>'logout_time',
+      CASE WHEN shift.legacy_summary THEN ${legacyTime("shift.actual_logout_time")} END) END AS check_out_time,
+    shift.updated_at AS last_seen,
+    COALESCE((session_details.items->-1->>'guard_session_id')::bigint,
+      CASE WHEN shift.legacy_summary THEN shift.guard_session_id END) AS guard_session_id,
+    shift.created_at,
     FLOOR(shift.scheduled_seconds / 60)::int AS shift_minutes,
     totals.minutes AS coverage_minutes, totals.minutes AS live_coverage_minutes,
     FLOOR(shift.scheduled_seconds / 60)::int - totals.minutes AS uncovered_minutes,
     totals.percent AS coverage_percent, totals.percent AS live_coverage_percent,
     CASE WHEN shift.first_login_at IS NOT NULL THEN
       GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (shift.first_login_at - shift.starts_at)) / 60))::int
-      ELSE shift.login_delay_minutes END AS login_delay_minutes,
+      WHEN shift.first_covered_at IS NOT NULL THEN
+        GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (shift.first_covered_at - shift.starts_at)) / 60))::int
+      WHEN shift.legacy_summary THEN shift.login_delay_minutes END AS login_delay_minutes,
     CASE WHEN shift.last_logout_at IS NOT NULL AND NOT shift.online THEN
       GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (shift.last_logout_at - shift.ends_at)) / 60))::int
-      ELSE shift.logout_delay_minutes END AS logout_delay_minutes,
+      WHEN shift.legacy_summary THEN shift.logout_delay_minutes END AS logout_delay_minutes,
     CASE WHEN shift.last_covered_at IS NOT NULL AND NOT shift.online THEN
       GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (shift.ends_at - shift.last_covered_at)) / 60))::int
-      ELSE shift.early_logout_minutes END AS early_logout_minutes,
+      WHEN shift.legacy_summary THEN shift.early_logout_minutes END AS early_logout_minutes,
     shift.online, shift.is_currently_online, shift.operational_status, shift.evaluation_status,
     CASE WHEN shift.operational_status = 'finished' THEN shift.evaluation_status ELSE shift.operational_status END AS display_status,
     CASE WHEN shift.evaluation_status = 'pending' THEN shift.operational_status ELSE shift.evaluation_status END AS coverage_status,
@@ -144,6 +175,7 @@ const shiftHistorySql = `
     SELECT json_agg(json_build_object(
       'guard_session_id', span.guard_session_id, 'guard_id', span.guard_id, 'guard_name', span.guard_name,
       'login_at', span.login_at, 'logout_at', span.logout_at, 'session_status', span.session_status,
+      'access_expires_at', span.access_expires_at,
       'login_time', COALESCE(${displayTime("span.login_at")}, ${legacyTime("span.login_time")}),
       'logout_time', COALESCE(${displayTime("span.logout_at")}, ${legacyTime("span.logout_time")}),
       'overlap_start', ${displayTime("CASE WHEN span.has_span THEN span.covers_from END")},
@@ -151,11 +183,11 @@ const shiftHistorySql = `
       'coverage_minutes', CASE WHEN span.has_span THEN
         GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (span.covers_to - span.covers_from)) / 60))::int ELSE 0 END
     ) ORDER BY span.covers_from, span.guard_session_id) AS items
-    FROM session_spans span WHERE span.shift_id = shift.id
+    FROM session_spans span WHERE span.shift_key = shift.shift_key
   ) session_details ON TRUE
   )
   SELECT scope.timezone, scope.day::text AS day,
-    COALESCE((SELECT json_agg(r ORDER BY r.shift_start_at, r.id) FROM response_rows r), '[]'::json) AS shifts
+    COALESCE((SELECT json_agg(r ORDER BY r.shift_start_at, r.shift_key) FROM response_rows r), '[]'::json) AS shifts
   FROM scope
 `;
 

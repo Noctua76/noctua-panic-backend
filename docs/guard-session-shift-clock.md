@@ -10,7 +10,7 @@ The Guard Web App displays the company-local values and receives the authoritati
 
 ## Event Logs attendance
 
-Event Logs uses one database time per request. A shift with a bound session keeps the selected start and end instants. A shift with no bound session uses the site's company calendar. The date filter selects the day the shift began in that calendar. When no day is selected, the existing view continues to include overnight shifts and the early shifts of the next day. The Dashboard renders the status and attendance totals returned by the Backend.
+Event Logs uses one database time per request. Event Logs groups attendance by site and the actual start and end instants of each session's shift. Two sessions linked to the same stored scheduled-shift row can represent different windows after a change of time basis. Each window has its own stable `shift_key`. Sessions with the same window contribute to one coverage total. A scheduled shift with no bound session uses the site's company calendar. The date filter selects the day the shift began in that calendar. When no day is selected, the existing view continues to include overnight shifts and the early shifts of the next day. The Dashboard renders the status and attendance totals returned by the Backend.
 
 Coverage uses the union of measured session intervals, clamped to the scheduled shift and the current time. Overlapping sessions cannot count twice. The access grace period is still available to the session, while the shift has finished and coverage has stopped. A full London night across the spring or autumn clock change is respectively 420 or 540 elapsed minutes.
 
