@@ -189,6 +189,7 @@ test('real PostgreSQL: tenant email policy, capture, delivery and idempotency',{
   assert.equal((await q('SELECT * FROM notification_email_sources')).length,1);
  }));
  await t.test('actual detector preserves 15-minute threshold and unique open SHIFT_DELAY semantics',()=>isolated(async({pool,q})=>{
+  await pool.query(fs.readFileSync(path.join(__dirname,'../database/2026-12-05-guard-operational-intelligence.sql'),'utf8'));
   const vm=require('node:vm');const server=fs.readFileSync(path.join(__dirname,'../server.js'),'utf8');
   const body=server.slice(server.indexOf('async function detectShiftDelayEvents()'),server.indexOf('function startShiftDelayMonitor()'));
   const ctx={pool,console:{log:()=>{}}};vm.createContext(ctx);vm.runInContext(body,ctx);
