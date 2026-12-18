@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const http = require("node:http");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
@@ -36,7 +37,7 @@ test("actual check-in, guard access, coverage, QR, dashboard and reminder SQL ag
   const database = `patrol_shift_clock_${process.pid}`;
   await admin.query(`CREATE DATABASE ${database} TEMPLATE template0`);
   url.pathname = "/" + database;
-  const pool = new Pool({ connectionString: url.toString(), max: 1 });
+  const pool = new Pool({ connectionString: url.toString(), max: 4 });
   t.after(async () => {
     await pool.end();
     await admin.query(`DROP DATABASE ${database}`);
@@ -62,6 +63,7 @@ test("actual check-in, guard access, coverage, QR, dashboard and reminder SQL ag
   await db(fixture("database/2026-12-05-guard-operational-intelligence.sql"));
   await db(fixture("database/2026-12-16-guards-operations-review.sql"));
   await db(migration);
+  await db(fixture("database/2026-12-18-guard-attendance-instants.sql"));
 
   let now = "2027-01-15T12:50:00Z";
   const setTime = iso => { assert.ok(Number.isFinite(Date.parse(iso))); now = iso; };
@@ -70,7 +72,7 @@ test("actual check-in, guard access, coverage, QR, dashboard and reminder SQL ag
   const errors = [];
   const reminders = [];
   const context = {
-    ...shiftClock, ...recurring, ...windows, PATROL_TIMING,
+    ...shiftClock, ...recurring, ...windows, ...require("../operations/guard-shift-history"), ...require("../patrol/scan-occurrence"), PATROL_TIMING,
     console: { log() {}, error(...args) { errors.push(args); } },
     pool: {
       query,
@@ -106,6 +108,7 @@ test("actual check-in, guard access, coverage, QR, dashboard and reminder SQL ag
   vm.runInContext(section("async function runPatrolPushScheduler", 'app.post("/push/test"') +
     "\nthis.runReminders = runPatrolPushScheduler;", context);
   vm.runInContext(section('app.get("/dashboard/metrics"', "// DASHBOARD INCIDENT TIMELINE"), context);
+  vm.runInContext(section('app.get(\n  "/guards/shifts/history"', "// ALL GUARDS"), context);
 
   async function guardRequest(token, route, body) {
     const req = { headers: { authorization: `Bearer ${token}` }, path: route, body };
@@ -134,6 +137,82 @@ test("actual check-in, guard access, coverage, QR, dashboard and reminder SQL ag
   });
   const iso = value => new Date(value).toISOString();
   const day = "2027-01-15";
+  const history = async (company, date) => {
+    const res = response();
+    await context["/guards/shifts/history"]({ auth: { effective_company_id: company }, query: { date } }, res);
+    assert.deepEqual(errors.splice(0), []);
+    assert.equal(res.statusCode, 200);
+    return res.body;
+  };
+  const bindCoverage = async (id, site, session, start, end) => {
+    await db(`INSERT INTO scheduled_shifts(id,site_id,guard_id,scheduled_start,scheduled_end,shift_label)
+      VALUES($1,$2,$2,$3,$4,'Synthetic Shift')`, [id, site, start, end]);
+    await db(`INSERT INTO scheduled_shift_sessions(scheduled_shift_id,guard_session_id,guard_id,overlap_start)
+      VALUES($1,$2,$3,$4)`, [id, session.id, site, start]);
+  };
+  const markedLogout = id => query(`UPDATE guard_sessions SET logout_time = CASE WHEN
+    set_config('aegis.guard_logout_basis','Europe/Athens@'||md5(current_query()),true) IS NOT NULL
+    THEN NOW() AT TIME ZONE 'Europe/Athens' END WHERE id=$1`, [id]);
+
+  await t.test("attendance migration retains writer instants without altering wall time or guessing legacy provenance", async () => {
+    const { rows:[login] } = await db(`INSERT INTO guard_sessions(guard_id,site_id,login_time)
+      SELECT 2,2,CASE WHEN set_config('aegis.guard_login_basis','Europe/Athens@'||md5(current_query()),true) IS NOT NULL
+        THEN NOW() AT TIME ZONE 'Europe/Athens' END
+      RETURNING id,attendance_login_at=NOW() AS exact,
+        login_time=(attendance_login_at AT TIME ZONE 'Europe/Athens') AS preserved`);
+    assert.equal(login.exact, true);
+    assert.equal(login.preserved, true);
+    const { rows:[logout] } = await db(`UPDATE guard_sessions SET logout_time = CASE WHEN
+      set_config('aegis.guard_logout_basis','database-session@'||md5(current_query()),true) IS NOT NULL THEN NOW() END
+      WHERE id=$1 RETURNING attendance_logout_at=NOW() AS exact, logout_time=attendance_logout_at::timestamp AS preserved`,
+    [login.id]);
+    assert.deepEqual(logout, { exact:true, preserved:true });
+    assert.equal((await db("SELECT attendance_login_at FROM guard_sessions WHERE id=70")).rows[0].attendance_login_at, null);
+    await db("DELETE FROM guard_sessions WHERE id=$1", [login.id]);
+  });
+  await t.test("Event Logs uses one as-of instant, clips the grace period, and preserves proven and legacy history", async () => {
+    setTime(`${day}T14:50:00Z`);
+    const modern = await checkIn(2, "history-london");
+    await bindCoverage(91, 2, modern, day + " 15:00", day + " 23:00");
+    await bindCoverage(92, 1, { id: (await checkIn(1, "history-athens")).id }, day + " 15:00", day + " 23:00");
+    setTime(`${day}T15:10:00Z`);
+    const logs = await history(2, day);
+    assert.equal(logs.timezone, "Europe/London");
+    assert.deepEqual(logs.shifts.map(({ id }) => id), [91]);
+    assert.deepEqual((await history(1, day)).shifts.map(({ id }) => id), [92]);
+    const [active] = logs.shifts;
+    assert.equal(active.shift_date, day);
+    assert.equal(active.display_status, "on_duty");
+    assert.equal(active.coverage_minutes, 10);
+    assert.equal(active.shift_minutes, 480);
+    assert.equal(active.sessions[0].login_time, day + "T14:50:00.000");
+    assert.equal(active.sessions[0].coverage_minutes, 10);
+    for (const [time, status] of [["23:00", "active"], ["23:10", "active"], ["23:15", "expired"]]) {
+      setTime(`${day}T${time}:00Z`);
+      const [ended] = (await history(2, day)).shifts;
+      assert.equal(ended.display_status, "completed");
+      assert.equal(ended.sessions[0].session_status, status);
+      assert.equal(ended.coverage_minutes, 480);
+      assert.equal(ended.coverage_percent, 100);
+    }
+    await markedLogout(modern.id);
+    assert.equal((await history(2, day)).shifts[0].sessions[0].session_status, "closed");
+    assert.equal((await history(2, day)).shifts[0].sessions[0].logout_time, day + "T23:15:00.000");
+    await db("UPDATE guard_sessions SET logout_time=login_time WHERE session_token='history-athens'");
+
+    await db("UPDATE guard_sessions SET logout_time='2027-01-15 23:10' WHERE id=70");
+    await db(`INSERT INTO scheduled_shifts(id,site_id,guard_id,scheduled_start,scheduled_end,shift_label)
+      VALUES(93,2,2,'2027-01-15 15:00','2027-01-15 23:00','Legacy');
+      INSERT INTO scheduled_shift_sessions(scheduled_shift_id,guard_session_id,guard_id,overlap_start,overlap_end)
+      VALUES(93,70,2,'2027-01-15 15:00','2027-01-15 23:00')`);
+    const legacy = (await history(2, day)).shifts.find(row => row.id === 93);
+    assert.equal(iso(legacy.shift_end_at), day + "T21:00:00.000Z");
+    assert.equal(legacy.coverage_minutes, 480);
+    assert.equal(legacy.sessions[0].logout_at, null, "uncertified historical logout remains uncertified");
+    assert.equal((await db("SELECT logout_time::text FROM guard_sessions WHERE id=70")).rows[0].logout_time, day + " 23:10:00");
+    await db("DELETE FROM scheduled_shifts WHERE id IN (91,92,93); DELETE FROM guard_sessions WHERE session_token IN ('history-london','history-athens')");
+  });
+
   await t.test("Athens and London handover and the exact expiry govern API, coverage and periodic closure", async () => {
     for (const [site, delta] of [[1, 2], [2, 0]]) {
       setTime(`${day}T${14 - delta}:50:00Z`);
@@ -229,6 +308,9 @@ test("actual check-in, guard access, coverage, QR, dashboard and reminder SQL ag
       assert.equal(iso(session.scheduled_shift_start_at), iso(start));
       assert.equal(iso(session.scheduled_shift_end_at), iso(end));
       assert.equal((Date.parse(end) - Date.parse(start)) / 3600000, hours);
+      const shiftId = 300 + hours;
+      await bindCoverage(shiftId, 2, session, start.slice(0, 10) + " 23:00", end.slice(0, 10) + " 07:00");
+
       setTime(new Date(Date.parse(patrolInstant) - 60 * 1000).toISOString());
       const board = (await guardRequest("synthetic-night", "/guard/patrols/board")).body.patrols;
       assert.equal(iso(board[0].scheduled_at_utc), iso(patrolInstant));
@@ -237,8 +319,189 @@ test("actual check-in, guard access, coverage, QR, dashboard and reminder SQL ag
       assert.equal((await dashboard(2))[0].patrol_status, "due_soon");
       setTime(new Date(Date.parse(end) + 15 * 60000).toISOString());
       assert.equal((await guardRequest("synthetic-night", "/guard/patrols/board")).statusCode, 401);
+      const [night] = (await history(2, start.slice(0, 10))).shifts;
+      assert.equal(night.shift_minutes, hours * 60);
+      assert.equal(night.coverage_minutes, hours * 60);
+      assert.equal(night.coverage_percent, 100);
+      assert.equal(night.shift_date, start.slice(0, 10));
+      assert.equal(night.display_status, "completed");
       await context.closeExpired();
       await db("UPDATE guard_sessions SET session_token=NULL WHERE session_token='synthetic-night'");
     }
   });
+
+  await t.test("selected QR identity stays exact through PostgreSQL, including overlapping Routine slots and old clients", async t => {
+    const qr = "00000000-0000-4000-8000-000000000002";
+    const foreignQr = "00000000-0000-4000-8000-000000000001";
+    await db(`UPDATE sites SET shift_rules='{"shifts":[{"start":"15:00","end":"23:00"}]}' WHERE id=2;
+      INSERT INTO patrol_schedules(id,site_id,patrol_point_id,schedule_type,active,start_time,interval_hours,created_at)
+      VALUES (910,2,2,'recurring',true,'15:45',1,'2026-01-15 12:00')`);
+    const open = async date => {
+      setTime(date + "T14:50:00Z");
+      await checkIn(2, "selection-" + date);
+      setTime(date + "T17:20:00Z");
+    };
+    const requestScan = (date, body) => guardRequest("selection-" + date, "/patrol/scan", {
+      schedule_id:910, schedule_type:"recurring", qr_token:qr, ...body,
+    });
+    const keyAt = (date, time) => `recurring:910:${date}T${time}:00.000000`;
+    const saved = async date => (await db(`SELECT to_char(scheduled_at,'HH24:MI') AS slot FROM patrol_logs
+      WHERE schedule_id=910 AND scheduled_at::date=$1::date ORDER BY scheduled_at`, [date])).rows.map(r => r.slot);
+
+    const root = process.env.AEGIS_PATROL_GUARD_SOURCE;
+    const runBrowserScan = async (date, hour, key) => {
+      if (!root) return requestScan(date, { occurrence_id:key });
+      const puppeteer = require("puppeteer");
+      const seen = [];
+      const failures = [];
+      const server = http.createServer(async (req, res) => {
+        try {
+          const pathname = new URL(req.url, "http://synthetic.invalid").pathname;
+          if (pathname === "/api/guard/patrols/board" || pathname === "/api/patrol/scan") {
+            let body = "";
+            for await (const chunk of req) body += chunk;
+            if (pathname.endsWith("/scan")) {
+              assert.equal(req.method, "POST");
+              seen.push(JSON.parse(body));
+            }
+            const result = await guardRequest("selection-" + date, pathname.slice(4), body ? JSON.parse(body) : undefined);
+            res.writeHead(result.statusCode, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify(result.body));
+          }
+          if (pathname === "/config.js") {
+            res.writeHead(200, { "Content-Type": "text/javascript" });
+            return res.end("window.AEGIS_CONFIG={backendBase:location.origin+'/api'};");
+          }
+          if (["/patrol.html", "/push.js", "/demo-guidance.js"].includes(pathname)) {
+            res.writeHead(200, { "Content-Type": pathname.endsWith(".js") ? "text/javascript" : "text/html" });
+            return res.end(fs.readFileSync(path.join(root, pathname.slice(1))));
+          }
+          res.writeHead(404);
+          res.end();
+        } catch (error) {
+          failures.push(error.message);
+          res.writeHead(500);
+          res.end();
+        }
+      });
+      await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+      const origin = "http://127.0.0.1:" + server.address().port;
+      let browser;
+      try {
+        browser = await puppeteer.launch({
+          headless:true, executablePath:process.env.CHROMIUM_PATH || await puppeteer.executablePath(),
+          args:["--no-sandbox","--disable-dev-shm-usage"],
+        });
+        const page = await browser.newPage();
+        await page.emulateTimezone("America/New_York");
+        await page.setRequestInterception(true);
+        page.on("pageerror", err => failures.push(err.message));
+        page.on("request", intercepted => {
+          if (intercepted.url().startsWith(origin + "/")) return intercepted.continue();
+          return intercepted.abort();
+        });
+        await page.evaluateOnNewDocument((token, qrValue) => {
+          delete window.Notification;
+          localStorage.setItem("aegis_guard_session", JSON.stringify({
+            guard:{id:2, full_name:"Synthetic guard",access_mode:"standard"}, session:{id:2},
+          }));
+          localStorage.setItem("guard_session_token", token);
+          Object.defineProperty(navigator, "geolocation", { value:{
+            getCurrentPosition: callback => callback({ coords:{ latitude:51.5, longitude:-0.1, accuracy:4 } }),
+          } });
+          window.Html5Qrcode = class {
+            async start(_device, _options, decode) { setTimeout(() => decode(qrValue), 10); }
+            async stop() {}
+            async clear() {}
+          };
+        }, "selection-" + date, qr);
+        await page.goto(origin + "/patrol.html");
+        await page.waitForFunction(() => document.querySelectorAll("#activeList article").length >= 2);
+        await page.evaluate(displayHour => {
+          const row = Array.from(document.querySelectorAll("#activeList article")).find(element =>
+            element.textContent.includes(displayHour + ":45") && element.textContent.includes("Synthetic point 2"));
+          if (!row?.querySelector("button")) throw new Error("Requested occurrence is missing from the Guard Board");
+          row.querySelector("button").click();
+        }, hour);
+        const recordedResponse = page.waitForResponse(r => r.url() === origin + "/api/patrol/scan");
+        await page.click("#startScanBtn");
+        const response = await recordedResponse;
+        const body = await response.json();
+        await page.waitForFunction(() => document.querySelector("#resultBox")?.textContent.includes("Patrol Completed Successfully"));
+        assert.deepEqual(seen.map(scan => scan.occurrence_id), [key]);
+        assert.match(await page.$eval("#resultBox", el => el.textContent), new RegExp(hour + ":45"));
+        assert.deepEqual(failures, []);
+        return { statusCode:response.status(), body };
+      } finally {
+        await browser?.close();
+        await new Promise(resolve => server.close(resolve));
+      }
+    };
+
+    for (const [date, time, uiHour] of [["2027-01-17","15:45","03"], ["2027-01-18","16:45","04"]]) {
+      await open(date);
+      const board = (await guardRequest("selection-" + date, "/guard/patrols/board")).body.patrols
+        .filter(row => Number(row.schedule_id) === 910 && row.scan_enabled);
+      assert.deepEqual(Array.from(board, row => row.occurrence_id), [keyAt(date,"15:45"),keyAt(date,"16:45")]);
+      const old = await requestScan(date, {});
+      assert.equal(old.body.code, "PATROL_SELECTION_REQUIRED");
+      assert.deepEqual(await saved(date), []);
+      const mismatch = await requestScan(date, { occurrence_id:keyAt(date,time), qr_token:foreignQr });
+      assert.equal(mismatch.body.code, "PATROL_QR_MISMATCH");
+      assert.deepEqual(await saved(date), []);
+      if (time === "16:45") {
+        setTime(date + "T17:46:00Z");
+        assert.equal((await requestScan(date, { occurrence_id:keyAt(date,"15:45") })).body.code, "PATROL_SCAN_WINDOW_CLOSED");
+        assert.deepEqual(await saved(date), []);
+        setTime(date + "T17:20:00Z");
+      }
+      const result = await runBrowserScan(date, uiHour, keyAt(date,time));
+      assert.equal(result.statusCode, 200);
+      assert.equal(result.body.occurrence_id, keyAt(date,time));
+      assert.equal(result.body.scan_window.scheduled_at, date + "T" + time + ":00.000");
+      assert.deepEqual(await saved(date), [time]);
+      const duplicate = await requestScan(date, { occurrence_id:keyAt(date,time) });
+      assert.equal(duplicate.body.code, "PATROL_ALREADY_COMPLETED");
+      assert.deepEqual(await saved(date), [time]);
+      assert.equal((await guardRequest("selection-" + date, "/guard/patrols/board")).body.patrols.some(row =>
+        row.occurrence_id === keyAt(date,"17:45") && row.status === "scheduled"), true);
+    }
+    const raceDay = "2027-01-19";
+    await open(raceDay);
+    const repeated = await Promise.all([1,2].map(() => requestScan(raceDay, { occurrence_id:keyAt(raceDay,"15:45") })));
+    assert.deepEqual(repeated.map(r => r.statusCode).sort(), [200,409]);
+    assert.deepEqual(await saved(raceDay), ["15:45"]);
+
+    const legacyDay = "2027-01-20";
+    await open(legacyDay);
+    setTime(legacyDay + "T15:43:00Z");
+    assert.equal((await requestScan(legacyDay, {})).body.occurrence_id, keyAt(legacyDay,"15:45"));
+    assert.deepEqual(await saved(legacyDay), ["15:45"]);
+    await db(`INSERT INTO patrol_schedules(id,site_id,patrol_point_id,schedule_type,active,scheduled_date,scheduled_time)
+      VALUES(911,2,2,'manual',true,'2027-01-20','15:45');
+      INSERT INTO random_patrol_days(id,company_id,site_id,patrol_point_id,local_date,timezone,configured_count)
+      VALUES(912,2,2,2,'2027-01-20','Europe/London',1);
+      INSERT INTO random_patrol_occurrences(id,random_patrol_day_id,company_id,site_id,patrol_point_id,sequence_number,scheduled_at)
+      VALUES(913,912,2,2,2,1,'2027-01-20 15:45')`);
+    for (const [type, id] of [["manual",911], ["random",913]]) {
+      const occurrence = type + ":" + id;
+      const result = await requestScan(legacyDay, { schedule_type:type, schedule_id:id, occurrence_id:occurrence });
+      assert.equal(result.statusCode, 200);
+      assert.equal(result.body.occurrence_id, occurrence);
+      assert.equal(Number(result.body.patrol[type==="random"?"random_occurrence_id":"schedule_id"]),id);
+      assert.equal((await requestScan(legacyDay, { schedule_type:type, schedule_id:id, occurrence_id:occurrence })).body.code,
+        "PATROL_ALREADY_COMPLETED");
+    }
+    setTime(legacyDay + "T12:50:00Z");
+    await checkIn(1, "selection-foreign");
+    setTime(legacyDay + "T15:43:00Z");
+    const denied = await guardRequest("selection-foreign","/patrol/scan", {
+      schedule_type:"recurring",schedule_id:910,occurrence_id:keyAt(legacyDay,"15:45"),qr_token:qr,
+    });
+    assert.equal(denied.statusCode,404);
+    assert.deepEqual(await saved(legacyDay), ["15:45"]);
+    t.diagnostic(root ? "Verified two actual Guard Chromium selections through the authenticated route and persisted scan rows" :
+      "Direct route coverage; the Chromium selector additionally runs when the pinned Guard source is provided");
+  });
+
 });

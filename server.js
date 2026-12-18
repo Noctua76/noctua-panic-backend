@@ -84,9 +84,11 @@ const {
 
 const { shiftInstant, shiftAccessExpiry, shiftAccessOpen, selectShiftAtCheckIn } =
   require("./operations/guard-shift-clock");
+const { shiftHistorySql, isShiftHistoryDay } = require("./operations/guard-shift-history");
 const { recurringSlots } = require("./patrol/recurring-slots");
 const { scanOpensAt, scanClosesAt, occurrenceStatus, matchesPatrolCompletion } =
   require("./patrol/occurrence-window");
+const { scanOccurrenceId, parseScanOccurrence } = require("./patrol/scan-occurrence");
 
 async function getCompanyTimezone(companyId) {
   const result = await pool.query(
@@ -5403,268 +5405,12 @@ app.get(
   requireAuth,
   async (req, res) => {
     try {
-      const tenantBypass = false;
-
-      const result = await pool.query(
-        `
-      SELECT
-        ss.id,
-        s.company_id,
-
-        ss.guard_id,
-        COALESCE(g.full_name, g.username, 'No Login') AS full_name,
-
-        ss.site_id,
-        s.name AS site_name,
-        s.location AS site_location,
-
-        to_char(ss.scheduled_start, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS shift_start,
-to_char(ss.scheduled_end, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS shift_end,
-
-FLOOR(
-  EXTRACT(EPOCH FROM (ss.scheduled_end - ss.scheduled_start)) / 60
-)::int AS shift_minutes,
-
-        ss.shift_label AS shift_label,
-
-        ss.actual_login_time AS check_in_time,
-        ss.actual_logout_time AS check_out_time,
-        ss.updated_at AS last_seen,
-
-        ss.coverage_minutes,
-        ss.uncovered_minutes,
-        ss.coverage_percent,
-        COALESCE(
-  (
-    SELECT SUM(
-      CASE
-        WHEN gs.logout_time IS NULL THEN
-          GREATEST(
-            FLOOR(
-              EXTRACT(EPOCH FROM (
-                LEAST((NOW() AT TIME ZONE 'Europe/Athens'), ss.scheduled_end)
-                - sss.overlap_start
-              )) / 60
-            ),
-            0
-          )
-        ELSE COALESCE(sss.coverage_minutes, 0)
-      END
-    )
-    FROM scheduled_shift_sessions sss
-    JOIN guard_sessions gs
-      ON gs.id = sss.guard_session_id
-    WHERE sss.scheduled_shift_id = ss.id
-  ),
-  0
-)::int AS live_coverage_minutes,
-
-ROUND(
-  (
-    COALESCE(
-      (
-        SELECT SUM(
-          CASE
-            WHEN gs.logout_time IS NULL THEN
-              GREATEST(
-                FLOOR(
-                  EXTRACT(EPOCH FROM (
-                    LEAST((NOW() AT TIME ZONE 'Europe/Athens'), ss.scheduled_end)
-                    - sss.overlap_start
-                  )) / 60
-                ),
-                0
-              )
-            ELSE COALESCE(sss.coverage_minutes, 0)
-          END
-        )
-        FROM scheduled_shift_sessions sss
-        JOIN guard_sessions gs
-          ON gs.id = sss.guard_session_id
-        WHERE sss.scheduled_shift_id = ss.id
-      ),
-      0
-    )
-    /
-    NULLIF(
-      FLOOR(EXTRACT(EPOCH FROM (ss.scheduled_end - ss.scheduled_start)) / 60),
-      0
-    )
-  ) * 100,
-  2
-) AS live_coverage_percent,
-        ss.login_delay_minutes,
-        ss.logout_delay_minutes,
-        ss.early_logout_minutes,
-        ss.guard_session_id,
-        ss.created_at,
-
-        EXISTS (
-          SELECT 1
-          FROM scheduled_shift_sessions sss
-          JOIN guard_sessions gs
-            ON gs.id = sss.guard_session_id
-          WHERE sss.scheduled_shift_id = ss.id
-            AND gs.logout_time IS NULL
-        ) AS online,
-
-        EXISTS (
-          SELECT 1
-          FROM scheduled_shift_sessions sss
-          JOIN guard_sessions gs
-            ON gs.id = sss.guard_session_id
-          WHERE sss.scheduled_shift_id = ss.id
-            AND gs.logout_time IS NULL
-            AND gs.last_heartbeat > (NOW() AT TIME ZONE 'Europe/Athens') - INTERVAL '90 seconds'
-        ) AS is_currently_online,
-
-        CASE
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_start
-            THEN 'scheduled'
-
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') >= ss.scheduled_start
-            AND (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_end
-            AND EXISTS (
-              SELECT 1
-              FROM scheduled_shift_sessions sss
-              JOIN guard_sessions gs
-                ON gs.id = sss.guard_session_id
-              WHERE sss.scheduled_shift_id = ss.id
-                AND gs.logout_time IS NULL
-            )
-            THEN 'on_duty'
-
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') >= ss.scheduled_start
-            AND (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_end
-            AND COALESCE(ss.coverage_minutes, 0) > 0
-            THEN 'in_progress'
-
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') >= ss.scheduled_start
-            AND (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_end
-            THEN 'no_guard'
-
-          ELSE 'finished'
-        END AS operational_status,
-
-        CASE
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_end
-            THEN 'pending'
-
-          WHEN COALESCE(ss.coverage_minutes, 0) = 0
-            THEN 'missed'
-
-          WHEN ss.coverage_status = 'completed'
-            THEN 'completed'
-
-          ELSE 'partial_coverage'
-        END AS evaluation_status,
-
-        CASE
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_start
-            THEN 'scheduled'
-
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_end
-            AND EXISTS (
-              SELECT 1
-              FROM scheduled_shift_sessions sss
-              JOIN guard_sessions gs
-                ON gs.id = sss.guard_session_id
-              WHERE sss.scheduled_shift_id = ss.id
-                AND gs.logout_time IS NULL
-            )
-            THEN 'on_duty'
-
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_end
-            AND COALESCE(ss.coverage_minutes, 0) > 0
-            THEN 'in_progress'
-
-          WHEN (NOW() AT TIME ZONE 'Europe/Athens') < ss.scheduled_end
-            THEN 'no_guard'
-
-          WHEN COALESCE(ss.coverage_minutes, 0) = 0
-            THEN 'missed'
-
-          WHEN ss.coverage_status = 'completed'
-            THEN 'completed'
-
-          ELSE 'partial_coverage'
-        END AS display_status,
-
-        COALESCE(
-          (
-            SELECT json_agg(
-              json_build_object(
-                'guard_session_id', sss.guard_session_id,
-                'guard_id', sss.guard_id,
-                'guard_name', COALESCE(sg.full_name, sg.username, 'Unknown Guard'),
-                'login_time', to_char(gs.login_time, 'YYYY-MM-DD"T"HH24:MI:SS.MS'),
-'logout_time', CASE
-  WHEN gs.logout_time IS NULL THEN NULL
-  ELSE to_char(gs.logout_time, 'YYYY-MM-DD"T"HH24:MI:SS.MS')
-END,
-'overlap_start', to_char(sss.overlap_start, 'YYYY-MM-DD"T"HH24:MI:SS.MS'),
-'overlap_end', CASE
-  WHEN sss.overlap_end IS NULL THEN NULL
-  ELSE to_char(sss.overlap_end, 'YYYY-MM-DD"T"HH24:MI:SS.MS')
-END,
-                'coverage_minutes',
-CASE
-  WHEN gs.logout_time IS NULL THEN
-    GREATEST(
-      FLOOR(
-        EXTRACT(EPOCH FROM (
-          LEAST((NOW() AT TIME ZONE 'Europe/Athens'), ss.scheduled_end)
-          - sss.overlap_start
-        )) / 60
-      ),
-      0
-    )
-  ELSE sss.coverage_minutes
-END
-              )
-              ORDER BY sss.overlap_start ASC
-            )
-            FROM scheduled_shift_sessions sss
-            JOIN guard_sessions gs
-              ON gs.id = sss.guard_session_id
-            LEFT JOIN guards sg
-              ON sg.id = sss.guard_id
-            WHERE sss.scheduled_shift_id = ss.id
-          ),
-          '[]'::json
-        ) AS sessions
-
-      FROM scheduled_shifts ss
-
-      LEFT JOIN guards g
-        ON g.id = ss.guard_id
-
-      LEFT JOIN sites s
-        ON s.id = ss.site_id
-
-        WHERE
-  (
-    $1::boolean IS FALSE
-    AND s.company_id = $2
-  )
-  AND ss.scheduled_end > to_char((NOW() AT TIME ZONE 'Europe/Athens')::date, 'YYYY-MM-DD')::timestamp
-  AND ss.scheduled_start < (
-    to_char((NOW() AT TIME ZONE 'Europe/Athens')::date + INTERVAL '1 day', 'YYYY-MM-DD')::timestamp
-    + INTERVAL '7 hours'
-  )
-
-ORDER BY ss.scheduled_start ASC
-        `,
-        [
-          tenantBypass,
-          req.auth.effective_company_id,
-        ]
-      );
-
-    res.json({
-      status: "ok",
-      shifts: result.rows
-    });
+      const day = req.query.date;
+      if (day !== undefined && !isShiftHistoryDay(day)) {
+        return res.status(400).json({ status: "error", message: "Invalid shift history date." });
+      }
+      const { rows: [history] } = await pool.query(shiftHistorySql, [req.auth.effective_company_id, day ?? null]);
+      return res.json({ status: "ok", ...(history || { shifts: [] }) });
 
   } catch (err) {
     console.error("Guard shift history error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
@@ -9935,7 +9681,7 @@ app.get(
 
         JOIN patrol_points pp
           ON pp.id = ps.patrol_point_id
-          AND pp.active = true
+          AND pp.site_id = ps.site_id AND pp.active = true
 
         CROSS JOIN LATERAL (
           SELECT
@@ -9973,7 +9719,7 @@ app.get(
 
         JOIN patrol_points pp
           ON pp.id = ps.patrol_point_id
-          AND pp.active = true
+          AND pp.site_id = ps.site_id AND pp.active = true
 
         WHERE ps.schedule_type = 'manual'
           AND ps.active = true
@@ -9994,10 +9740,11 @@ app.get(
         FROM random_patrol_occurrences rpo
         INNER JOIN random_patrol_days rpd ON rpd.id = rpo.random_patrol_day_id
         INNER JOIN patrol_points pp
-          ON pp.id = rpo.patrol_point_id AND pp.active = TRUE
+          ON pp.id = rpo.patrol_point_id AND pp.site_id = rpo.site_id AND pp.active = TRUE
         WHERE rpo.site_id = (SELECT site_id FROM active_session)
           AND rpo.company_id = $7::int
-          AND rpd.company_id = $7::int
+          AND rpd.company_id = $7::int AND rpd.site_id = rpo.site_id
+          AND rpd.patrol_point_id = rpo.patrol_point_id
           AND NOW() >= (rpo.scheduled_at AT TIME ZONE rpd.timezone)
             - INTERVAL '${PATROL_TIMING.revealMinutesBefore} minutes'
       ),
@@ -10035,6 +9782,7 @@ app.get(
       )
       SELECT schedule_instance_id, schedule_id, schedule_type, site_id, point_id,
         checkpoint, reminder_minutes_before,
+        ${scanOccurrenceId("schedule_type", "schedule_id", "scheduled_at")} AS occurrence_id,
         to_char(scheduled_instant AT TIME ZONE $4::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scheduled_at,
         to_char(opens_at AT TIME ZONE $4::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scan_available_from,
         to_char(closes_at AT TIME ZONE $4::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scan_available_until,
@@ -10059,6 +9807,8 @@ app.get(
     pp.point_name AS checkpoint,
     COALESCE(pl.schedule_type, 'recurring') AS schedule_type,
     pl.schedule_id,
+    ${scanOccurrenceId("CASE WHEN pl.random_occurrence_id IS NOT NULL THEN 'random' ELSE COALESCE(pl.schedule_type, 'recurring') END",
+      "COALESCE(pl.random_occurrence_id, pl.schedule_id)", "pl.scheduled_at")} AS occurrence_id,
     to_char(
       (pl.scheduled_at AT TIME ZONE COALESCE(rpd.timezone, $6::text)) AT TIME ZONE $6::text,
       'YYYY-MM-DD"T"HH24:MI:SS.MS'
@@ -10796,29 +10546,34 @@ app.post("/push/test", requireGuardAuth, async (req, res) => {
 });
 
 app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
+  let resolvedOccurrenceId;
   try {
     const {
       schedule_id,
       schedule_type,
+      occurrence_id,
       qr_token,
       latitude,
       longitude,
       accuracy,
     } = req.body;
 
-    const normalizedScheduleId = Number(schedule_id);
-    const normalizedScheduleType = String(schedule_type || "").toLowerCase();
-    const normalizedQrToken =
-      typeof qr_token === "string" ? qr_token.trim() : "";
+    const selection = occurrence_id === undefined ? null : parseScanOccurrence(occurrence_id);
+    const suppliedScheduleId = schedule_id === undefined ? null : Number(schedule_id);
+    const suppliedScheduleType = String(schedule_type || "").toLowerCase();
+    const normalizedScheduleId = selection?.id ?? suppliedScheduleId;
+    const normalizedScheduleType = selection?.type || suppliedScheduleType;
+    const normalizedQrToken = typeof qr_token === "string" ? qr_token.trim() : "";
 
-    if (
-      !Number.isInteger(normalizedScheduleId) ||
-      normalizedScheduleId <= 0 ||
-      !normalizedQrToken
-    ) {
+    if ((occurrence_id !== undefined && !selection) ||
+        (selection && suppliedScheduleId !== null && suppliedScheduleId !== selection.id) ||
+        (selection && suppliedScheduleType && suppliedScheduleType !== selection.type) ||
+        !Number.isSafeInteger(normalizedScheduleId) || normalizedScheduleId <= 0 ||
+        !["", "recurring", "manual", "random"].includes(normalizedScheduleType) ||
+        !normalizedQrToken) {
       return res.status(400).json({
-        status: "error",
-        message: "A valid schedule_id and qr_token are required",
+        status: "error", code: "INVALID_PATROL_OCCURRENCE",
+        message: "Invalid patrol selection. Refresh the Patrol Board and select the patrol again.",
       });
     }
 
@@ -10842,7 +10597,7 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
           pp.qr_token,
           pp.active AS point_active,
           ${PATROL_TIMING.revealMinutesBefore}::int AS reminder_minutes_before,
-          to_char(rpo.scheduled_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scheduled_at,
+          to_char(rpo.scheduled_at, 'YYYY-MM-DD"T"HH24:MI:SS.US') AS scheduled_at,
           rpd.timezone AS source_zone
         FROM random_patrol_occurrences rpo
         INNER JOIN random_patrol_days rpd ON rpd.id = rpo.random_patrol_day_id
@@ -10851,7 +10606,8 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
         WHERE rpo.id = $1
           AND rpo.site_id = $2
           AND rpo.company_id = $3
-          AND rpd.company_id = $3
+          AND rpd.company_id = $3 AND rpd.site_id = rpo.site_id
+          AND rpd.patrol_point_id = rpo.patrol_point_id
           AND s.company_id = $3
           AND pp.active = TRUE AND pp.site_id = rpo.site_id
         LIMIT 1
@@ -10868,7 +10624,7 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
         pp.point_name,
         pp.qr_token,
         pp.active AS point_active,
-        ps.reminder_minutes_before
+        ps.reminder_minutes_before, ps.active
 
       FROM patrol_schedules ps
 
@@ -10881,17 +10637,19 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
       WHERE ps.id = $1
         AND ps.site_id = $2
         AND s.company_id = $3
-        AND ps.active = true
+        AND ($4::text = '' OR ps.schedule_type = $4)
+        AND (ps.active OR (ps.schedule_type = 'manual' AND ps.manual_status = 'completed'))
         AND pp.active = true
       LIMIT 1
         `,
-        [normalizedScheduleId, siteId, companyId]
+        [normalizedScheduleId, siteId, companyId, normalizedScheduleType]
       );
 
     if (patrolResult.rows.length === 0) {
       return res.status(404).json({
         status: "error",
-        message: "Scheduled patrol not found or inactive",
+        code: "PATROL_OCCURRENCE_NOT_FOUND",
+        message: "Selected patrol is no longer available. Refresh the Patrol Board.",
       });
     }
 
@@ -10900,7 +10658,8 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
     if (String(patrol.qr_token) !== normalizedQrToken) {
       return res.status(403).json({
         status: "error",
-        message: "QR token does not match this patrol checkpoint",
+        code: "PATROL_QR_MISMATCH",
+        message: "This QR code does not match the selected patrol checkpoint.",
       });
     }
 
@@ -10912,7 +10671,8 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
           (ps.created_at AT TIME ZONE $2::text)::date + ps.start_time AS anchor_time,
           NOW() AT TIME ZONE $2::text AS local_now
         FROM patrol_schedules ps
-        WHERE $8::text <> 'random' AND ps.id = $1 AND ps.site_id = $3 AND ps.active
+        WHERE $8::text <> 'random' AND ps.id = $1 AND ps.site_id = $3
+          AND (ps.active OR (ps.schedule_type = 'manual' AND ps.manual_status = 'completed'))
       ),
       candidates AS (
         SELECT $7::timestamp AS scheduled_at WHERE $8::text = 'random'
@@ -10924,8 +10684,8 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
         FROM schedule_context sc
         CROSS JOIN LATERAL ${recurringSlots(
           "sc.anchor_time", "sc.interval_hours",
-          "sc.local_now - make_interval(hours => GREATEST(sc.interval_hours, 2)) - INTERVAL '1 hour'",
-          "sc.local_now + make_interval(hours => sc.interval_hours) + INTERVAL '1 hour'"
+          "COALESCE($10::timestamp, sc.local_now - make_interval(hours => GREATEST(sc.interval_hours, 2)) - INTERVAL '1 hour')",
+          "COALESCE($10::timestamp + INTERVAL '1 microsecond', sc.local_now + make_interval(hours => sc.interval_hours) + INTERVAL '1 hour')"
         )} AS slot(scheduled_at)
         WHERE sc.schedule_type = 'recurring'
       ),
@@ -10940,85 +10700,77 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
         WHERE (NOT COALESCE($5::timestamptz > $4::timestamptz, FALSE)
             OR (scheduled_instant >= $4::timestamptz AND scheduled_instant < $5::timestamptz))
           AND is_company_operational_at($6::int, scheduled_at, $2::text)
+      ),
+      outcomes AS (
+        SELECT w.*, completion.id AS completed_log_id,
+          ($12::boolean AND NOW() >= opens_at AND NOW() < closes_at AND completion.id IS NULL) AS eligible
+        FROM occurrence_windows w
+        LEFT JOIN LATERAL (
+          SELECT pl.id FROM patrol_logs pl
+          WHERE pl.site_id = $3 AND pl.point_id = $11
+            AND ${matchesPatrolCompletion("pl", "$8::text", "$1::bigint", "w.scheduled_at")}
+          ORDER BY pl.id DESC LIMIT 1
+        ) completion ON TRUE
       )
-      SELECT to_char(scheduled_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scheduled_at,
+      SELECT ${scanOccurrenceId("$8::text", "$1::bigint", "scheduled_at")} AS occurrence_id,
+        to_char(scheduled_at, 'YYYY-MM-DD"T"HH24:MI:SS.US') AS scheduled_at,
         to_char(scheduled_instant AT TIME ZONE $9::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scheduled_at_display,
         to_char(opens_at AT TIME ZONE $2::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scan_available_from,
         to_char(closes_at AT TIME ZONE $2::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS scan_available_until,
         to_char(opens_at AT TIME ZONE $9::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS opens_at_display,
         to_char(closes_at AT TIME ZONE $9::text, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS closes_at_display,
-        scheduled_instant, opens_at, closes_at,
+        scheduled_instant, opens_at, closes_at, eligible, completed_log_id,
+        COUNT(*) FILTER (WHERE eligible) OVER ()::int AS eligible_count,
         ${occurrenceStatus("NOW()", "scheduled_instant", "opens_at", "closes_at")} AS current_status,
         GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - scheduled_instant)) / 60))::int AS delay_minutes
-      FROM occurrence_windows
-      ORDER BY (NOW() >= opens_at AND NOW() < closes_at) DESC,
+      FROM outcomes
+      ORDER BY eligible DESC, (NOW() >= opens_at AND NOW() < closes_at) DESC,
         ABS(EXTRACT(EPOCH FROM (NOW() - scheduled_instant))), scheduled_instant
       LIMIT 1
       `,
       [normalizedScheduleId, sourceZone, siteId, scheduledShiftStart, scheduledShiftEnd,
-        companyId, patrol.scheduled_at ?? null, patrol.schedule_type, companyTimezone]
+        companyId, patrol.scheduled_at ?? null, patrol.schedule_type, companyTimezone, selection?.scheduled ?? null,
+        patrol.point_id, patrol.active !== false]
     );
-
-    if (windowResult.rows.length === 0) {
-      return res.status(409).json({
-        status: "error",
-        message: "No valid patrol occurrence could be resolved",
-        scan_enabled: false,
-      });
-    }
 
     const scanWindow = windowResult.rows[0];
+    if (!scanWindow || (selection && scanWindow.occurrence_id !== occurrence_id)) {
+      return res.status(409).json({
+        status: "error", code: "PATROL_OCCURRENCE_NOT_FOUND", scan_enabled: false,
+        message: "Selected patrol is no longer available for this shift. Refresh the Patrol Board.",
+      });
+    }
 
-    if (scanWindow.current_status === "scheduled") {
-      return res.status(403).json({
-        status: "error",
-        message: "Scan not allowed yet",
-        current_status: "scheduled",
-        scan_enabled: false,
+    if (!selection && scanWindow.eligible_count > 1) {
+      return res.status(409).json({
+        status: "error", code: "PATROL_SELECTION_REQUIRED", scan_enabled: false,
+        message: "More than one patrol is open. Refresh the Patrol Board and select the exact scheduled patrol again. If this persists, reload the Guard Web App to update it.",
+      });
+    }
+
+    if (scanWindow.completed_log_id) {
+      return res.status(409).json({
+        status: "error", code: "PATROL_ALREADY_COMPLETED", scan_enabled: false,
+        message: "The selected patrol has already been completed.",
+        occurrence_id: scanWindow.occurrence_id, patrol_log_id: scanWindow.completed_log_id,
+      });
+    }
+
+    if (!scanWindow.eligible) {
+      const tooEarly = scanWindow.current_status === "scheduled";
+      return res.status(tooEarly ? 403 : 409).json({
+        status: "error", code: tooEarly ? "PATROL_SCAN_NOT_YET_OPEN" : "PATROL_SCAN_WINDOW_CLOSED",
+        message: tooEarly ? "The selected patrol scan window is not open yet." : "The selected patrol scan window has closed.",
+        occurrence_id: scanWindow.occurrence_id, current_status: scanWindow.current_status, scan_enabled: false,
         scan_available_from: scanWindow.opens_at_display,
         scan_available_until: scanWindow.closes_at_display,
       });
     }
 
-    if (scanWindow.current_status === "missed") {
-      return res.status(409).json({
-        status: "error",
-        message: "Patrol missed",
-        current_status: "missed",
-        scan_enabled: false,
-        scan_available_from: scanWindow.opens_at_display,
-        scan_available_until: scanWindow.closes_at_display,
-      });
-    }
-
-    const duplicateResult = await pool.query(
-      `
-      SELECT id
-      FROM patrol_logs
-      WHERE site_id = $1
-        AND point_id = $2
-        AND ${matchesPatrolCompletion("patrol_logs", "$4::text", "$3::int", "$5::timestamp")}
-      LIMIT 1
-      `,
-      [
-        patrol.site_id,
-        patrol.point_id,
-        normalizedScheduleId,
-        patrol.schedule_type,
-        scanWindow.scheduled_at,
-      ]
-    );
-
-    if (duplicateResult.rows.length > 0) {
-      return res.status(409).json({
-        status: "error",
-        message: "This patrol has already been completed",
-        patrol_log_id: duplicateResult.rows[0].id,
-      });
-    }
-
+    resolvedOccurrenceId = scanWindow.occurrence_id;
     const insertResult = await pool.query(
       `
+      WITH recorded AS (
       INSERT INTO patrol_logs (
         site_id,
         point_id,
@@ -11051,10 +10803,33 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
         false,
         $11,$12,$13,$14,$15
       FROM guard_sessions gs
+      JOIN sites s ON s.id = gs.site_id AND s.company_id = $19 AND s.status = 'active'
+      JOIN companies c ON c.id = s.company_id AND c.status IN ('active', 'pilot')
+      JOIN guards g ON g.id = gs.guard_id AND g.site_id = s.id AND g.access_mode = 'standard'
+      JOIN patrol_points pp ON pp.id = $2 AND pp.site_id = s.id AND pp.active AND pp.qr_token::text = $5
       WHERE gs.id = $4 AND gs.guard_id = $3 AND gs.site_id = $1 AND gs.logout_time IS NULL
         AND ${shiftAccessOpen("gs")}
         AND NOW() >= $17::timestamptz AND NOW() < $18::timestamptz
+        AND (CASE WHEN $12::text = 'random' THEN EXISTS (
+          SELECT 1 FROM random_patrol_occurrences rpo
+          JOIN random_patrol_days rpd ON rpd.id = rpo.random_patrol_day_id
+          WHERE rpo.id = $13 AND rpo.company_id = c.id AND rpo.site_id = s.id
+            AND rpo.patrol_point_id = pp.id AND rpo.scheduled_at = $9::timestamp
+            AND rpd.company_id = c.id AND rpd.site_id = s.id AND rpd.patrol_point_id = pp.id
+        ) ELSE EXISTS (
+          SELECT 1 FROM patrol_schedules ps
+          WHERE ps.id = $11 AND ps.site_id = s.id AND ps.patrol_point_id = pp.id
+            AND ps.active AND ps.schedule_type = $12
+        ) END)
       RETURNING *
+      ), closed_manual AS (
+        UPDATE patrol_schedules ps SET active = false, manual_status = 'completed'
+        FROM recorded
+        WHERE recorded.schedule_type = 'manual' AND ps.id = recorded.schedule_id
+          AND ps.site_id = recorded.site_id AND ps.patrol_point_id = recorded.point_id
+        RETURNING ps.id
+      )
+      SELECT * FROM recorded
       `,
       [
         patrol.site_id,
@@ -11075,32 +10850,36 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
         scanWindow.scheduled_instant,
         scanWindow.opens_at,
         scanWindow.closes_at,
+        companyId,
       ]
     );
 
     if (insertResult.rows.length === 0) {
-      return res.status(409).json({
-        status: "error", message: "Patrol scan window closed", scan_enabled: false,
-      });
-    }
-
-    if (patrol.schedule_type === "manual") {
-      await pool.query(
-        `
-        UPDATE patrol_schedules
-        SET
-          active = false,
-          manual_status = 'completed'
-        WHERE id = $1
-          AND schedule_type = 'manual'
-        `,
-        [normalizedScheduleId]
+      // A concurrent Extra scan can have closed the schedule between the
+      // eligibility read and the insert. Report that completion if it exists.
+      const duplicate = await pool.query(
+        `SELECT pl.id FROM patrol_logs pl
+         WHERE pl.site_id = $1 AND pl.point_id = $2
+           AND ${matchesPatrolCompletion("pl", "$3::text", "$4::bigint", "$5::timestamp")}
+         LIMIT 1`,
+        [siteId, patrol.point_id, patrol.schedule_type, normalizedScheduleId, scanWindow.scheduled_at]
       );
+      if (duplicate.rows.length) {
+        return res.status(409).json({
+          status: "error", code: "PATROL_ALREADY_COMPLETED", occurrence_id: scanWindow.occurrence_id,
+          message: "The selected patrol has already been completed.", patrol_log_id: duplicate.rows[0].id,
+        });
+      }
+      return res.status(409).json({
+        status: "error", code: "PATROL_SCAN_WINDOW_CLOSED",
+        message: "The selected patrol scan window has closed.", scan_enabled: false,
+      });
     }
 
     res.json({
       status: "ok",
       message: "Patrol completed successfully",
+      occurrence_id: scanWindow.occurrence_id,
       patrol: insertResult.rows[0],
       checkpoint: {
         id: patrol.point_id,
@@ -11113,7 +10892,6 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
       },
     });
   } catch (err) {
-    console.error("Patrol scan error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
 
     if (
       err.code === "23505" &&
@@ -11121,10 +10899,13 @@ app.post("/patrol/scan", requireGuardAuth, async (req, res) => {
     ) {
       return res.status(409).json({
         status: "error",
-        message: "This patrol has already been completed",
+        code: "PATROL_ALREADY_COMPLETED",
+        occurrence_id: resolvedOccurrenceId,
+        message: "The selected patrol has already been completed.",
       });
     }
 
+    console.error("Patrol scan error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
     res.status(500).json({
       status: "error",
       message: "Failed to complete patrol scan",
