@@ -44,7 +44,11 @@ const {
 } = require("./patrol/random-patrols");
 const { PATROL_TIMING } = require("./patrol/lifecycle");
 const { createPatrolScanLocation } = require("./patrol/scan-location");
-const patrolScanLocation = createPatrolScanLocation({ pool, reverseEndpoint: process.env.PATROL_SCAN_REVERSE_GEOCODE_URL });
+const patrolScanLocation = createPatrolScanLocation({
+  pool,
+  enabled: process.env.PATROL_SCAN_GEOAPIFY_ENABLED === "true",
+  apiKey: process.env.PATROL_SCAN_GEOAPIFY_API_KEY,
+});
 const { createShiftReportsRouter } = require("./reports/shift-reports");
 const { createShiftReportVideoRuntime } = require("./reports/video/routes");
 const { createSupabaseGuardReportsStorage } = require("./storage/supabase-storage");

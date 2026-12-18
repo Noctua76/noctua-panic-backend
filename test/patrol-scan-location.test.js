@@ -6,9 +6,18 @@ const { createDashboardRbac } = require("../auth/dashboard-rbac");
 const { sensitiveResponseCache } = require("../security/sensitive-response-cache");
 const { createPatrolScanLocation } = require("../patrol/scan-location");
 
-const privateEndpoint = "https://synthetic-geocoder.invalid/reverse";
+const testKey = "SYNTHETIC_GEOAPIFY_KEY";
+const osm = { sourcename: "openstreetmap", attribution: "© OpenStreetMap contributors",
+  url: "https://www.openstreetmap.org/copyright" };
+const osmCredit = { label: osm.attribution, url: osm.url };
+const building = {
+  formatted: "12 Synthetic Avenue, Synthetic City 123 45, Synthetic Country",
+  street: "Synthetic Avenue", housenumber: "12", city: "Synthetic City",
+  result_type: "building", distance: 18, rank: { confidence: 0.96 }, datasource: osm,
+};
+const unavailable = { kind: "unavailable", label: null };
 
-async function fixture(t, { reverseEndpoint = privateEndpoint, responseAddress, fetchError = false, now } = {}) {
+async function fixture(t, { enabled = true, apiKey = testKey, results = [], status = 200, fetchError = false, now } = {}) {
   const reads = [];
   const requests = [];
   const pool = {
@@ -23,10 +32,10 @@ async function fixture(t, { reverseEndpoint = privateEndpoint, responseAddress, 
   };
   const fetchImpl = async (url, options) => {
     requests.push({ url, options });
-    if (fetchError) throw Error("Synthetic provider failure");
-    return Response.json({ address: responseAddress, display_name: "Unverified display label" });
+    if (fetchError) throw Error(`Synthetic provider failure with ${url}`);
+    return Response.json(status === 200 ? { results } : { error: testKey }, { status });
   };
-  const service = createPatrolScanLocation({ pool, reverseEndpoint, fetchImpl, now });
+  const service = createPatrolScanLocation({ pool, enabled, apiKey, fetchImpl, now });
   const app = express();
   app.use(sensitiveResponseCache);
   app.get("/patrols/sites/:siteId/scans/:scanId/location", (req, res, next) => {
@@ -49,35 +58,43 @@ async function fixture(t, { reverseEndpoint = privateEndpoint, responseAddress, 
   return { read, reads, requests, enabled: service.enabled };
 }
 
-test("scan location uses the authorized record's exact GPS and returns a full address when available", async (t) => {
-  const { read, requests, reads } = await fixture(t, {
-    responseAddress: {
-      road: "Synthetic Avenue", house_number: "12", suburb: "Synthetic District",
-      city: "Synthetic City", postcode: "123 45", country: "Synthetic Country",
-    },
-  });
+test("scan location sends the authorized scan's exact GPS to Geoapify EU and displays its formatted address", async (t) => {
+  const { read, requests, reads } = await fixture(t, { results: [building] });
   const response = await read("/8/scans/10/location?lat=38&lon=24");
   assert.equal(response.status, 200);
   assert.match(response.headers.get("cache-control"), /no-store/);
   assert.deepEqual(await response.json(), {
-    status: "ok", location: { kind: "address", label: "Synthetic Avenue 12, 123 45 Synthetic City, Synthetic Country" },
+    status: "ok", location: { kind: "address", label: building.formatted, source: osmCredit },
   });
   assert.deepEqual(reads, [[10, 8, 2]]);
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].url.origin, "https://synthetic-geocoder.invalid");
+  assert.equal(requests[0].url.origin, "https://api-eu.geoapify.com");
+  assert.equal(requests[0].url.pathname, "/v1/geocode/reverse");
   assert.equal(requests[0].url.searchParams.get("lat"), "0.0000");
   assert.equal(requests[0].url.searchParams.get("lon"), "23.50001");
+  assert.equal(requests[0].url.searchParams.get("apiKey"), testKey);
+  assert.equal(requests[0].url.searchParams.get("format"), "json");
+  assert.deepEqual([...requests[0].url.searchParams.keys()].sort(), ["apiKey", "format", "lat", "limit", "lon"]);
   assert.equal(requests[0].options.redirect, "error");
 });
 
-test("scan location falls back to the area or municipality without a street number", async (t) => {
-  const { read } = await fixture(t, { responseAddress: { road: "Synthetic Avenue", municipality: "Synthetic Municipality" } });
-  assert.deepEqual((await (await read()).json()).location, { kind: "area", label: "Synthetic Municipality" });
+test("the formatted address is preserved when a country's address does not have a street name", async (t) => {
+  const formatted = "東京都港区芝公園4丁目2番8号、日本";
+  const { read } = await fixture(t, { results: [{ ...building, formatted, street: undefined, housenumber: "4-2-8" }] });
+  assert.deepEqual((await (await read()).json()).location, { kind: "address", label: formatted, source: osmCredit });
+});
+
+test("only nearby high-confidence building or amenity results with an address number are shown as addresses", async (t) => {
+  for (const change of [{ housenumber: "" }, { distance: 76 }, { distance: null },
+    { rank: { confidence: 0.79 } }, { result_type: "street" }]) {
+    const { read } = await fixture(t, { results: [{ ...building, ...change, municipality: "Synthetic Municipality" }] });
+    assert.deepEqual((await (await read()).json()).location,
+      { kind: "area", label: "Synthetic Municipality", source: osmCredit });
+  }
 });
 
 test("scan location is unavailable when there is no usable area or valid GPS", async (t) => {
-  const { read, requests } = await fixture(t, { responseAddress: { country: "Synthetic Country", road: "Synthetic Avenue" } });
-  const unavailable = { kind: "unavailable", label: null };
+  const { read, requests } = await fixture(t, { results: [{ country: "Synthetic Country", street: "Synthetic Avenue" }] });
   assert.deepEqual((await (await read()).json()).location, unavailable);
   assert.equal(requests.length, 1);
   assert.deepEqual((await (await read("/8/scans/11/location")).json()).location, unavailable);
@@ -98,25 +115,23 @@ test("scan lookup checks auth, permission, site and tenant before using the geoc
 test("the approved endpoint serves cached locations and refreshes them after expiry", async (t) => {
   let time = Date.now();
   const { read, requests, enabled } = await fixture(t, {
-    responseAddress: { town: "Synthetic Town" },
+    results: [{ town: "Synthetic Town", datasource: { sourcename: "geonames", attribution: "© GeoNames", url: "https://www.geonames.org/" } }],
     now: () => time,
   });
   assert.equal(enabled, true);
-  const area = { kind: "area", label: "Synthetic Town" };
+  const area = { kind: "area", label: "Synthetic Town", source: { label: "© GeoNames", url: "https://www.geonames.org/" } };
   assert.deepEqual((await (await read()).json()).location, area);
   assert.deepEqual((await (await read()).json()).location, area);
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].url.searchParams.get("zoom"), "18");
   assert.match(requests[0].options.headers["User-Agent"], /^AegisLinkSecurityOperations\//);
   time += 25 * 60 * 60 * 1000;
   assert.deepEqual((await (await read()).json()).location, area);
   assert.equal(requests.length, 2);
 });
 
-test("absent configuration and all public Nominatim URLs leave Scan Location disabled without network traffic", async (t) => {
-  for (const reverseEndpoint of ["", "http://nominatim.openstreetmap.org/reverse",
-    "https://nominatim.openstreetmap.org/reverse", "https://nominatim.openstreetmap.org./reverse"]) {
-    const { read, reads, requests, enabled } = await fixture(t, { reverseEndpoint });
+test("a missing key or disabled feature leaves Scan Location disabled without network traffic", async (t) => {
+  for (const config of [{ enabled: false }, { apiKey: "" }, { apiKey: "  " }]) {
+    const { read, reads, requests, enabled } = await fixture(t, config);
     assert.equal(enabled, false);
     const response = await read();
     assert.equal(response.status, 404);
@@ -125,8 +140,23 @@ test("absent configuration and all public Nominatim URLs leave Scan Location dis
   }
 });
 
-test("a provider failure returns unavailable and leaves the saved scan intact", async (t) => {
-  const { read, requests } = await fixture(t, { fetchError: true });
-  assert.deepEqual((await (await read()).json()).location, { kind: "unavailable", label: null });
-  assert.equal(requests.length, 1);
+test("provider failures return unavailable without caching or disclosing the upstream URL or key", async (t) => {
+  for (const failure of [{ fetchError: true }, { status: 429 }, { status: 503 }]) {
+    const { read, requests } = await fixture(t, failure);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.deepEqual(await (await read()).json(), { status: "ok", location: unavailable });
+    }
+    assert.equal(requests.length, 2);
+  }
+});
+
+test("an empty provider result is cached briefly and unsafe attribution URLs are omitted", async (t) => {
+  const missing = await fixture(t);
+  assert.deepEqual((await (await missing.read()).json()).location, unavailable);
+  assert.deepEqual((await (await missing.read()).json()).location, unavailable);
+  assert.equal(missing.requests.length, 1);
+  const unsafe = await fixture(t, { results: [{
+    city: "Synthetic City", datasource: { attribution: "Synthetic data source", url: "javascript:alert(1)" },
+  }] });
+  assert.deepEqual((await (await unsafe.read()).json()).location.source, { label: "Synthetic data source", url: null });
 });

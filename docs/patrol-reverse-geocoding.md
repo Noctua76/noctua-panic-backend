@@ -1,11 +1,20 @@
 # Last Patrol Scan Location
 
-The Last Patrol dialog can look up an address when it opens. The Backend uses the GPS saved with the authorized scan, returns the full address or a locality, and leaves the scan record intact. The Dashboard credits OpenStreetMap for a result and links directly to the original recorded GPS. When the Backend has no eligible endpoint, the dialog hides Scan Location and still opens the original GPS.
+Opening Last Patrol requests an address for the scan already associated with the selected site and company. Backend authorization and the site, company and scan match are checked before any outbound request. Only the stored coordinates and reverse-geocoding parameters go to the Geoapify EU endpoint. The original scan remains intact and its GPS link uses the recorded coordinates.
 
-The optional `PATROL_SCAN_REVERSE_GEOCODE_URL` is read by Last Patrol alone. It is unset for the current release candidate. An independently approved HTTPS Nominatim-compatible endpoint could be configured for this feature only. Any replacement provider must have its usage conditions verified, including any upstream public quota. A temporary, bounded cache keeps results per company and coordinate pair for 24 hours, or one hour for a confirmed no-result. Transport failures are not cached. Switching the endpoint requires restarting the Backend. No database migration or new service is included.
+After review, use `PATROL_SCAN_GEOAPIFY_ENABLED=true` and the Backend-only secret `PATROL_SCAN_GEOAPIFY_API_KEY` from a Geoapify Free project. If either is absent, Scan Location is hidden and the provider receives no requests. The existing guard location, Panic Alert and notification routing keep their production behavior. No database migration or new infrastructure is required.
 
-## Public Nominatim review
+A full address uses the provider's `formatted` value when the result type is building or amenity, the result has an address number, the distance is 75 m or less, and confidence is at least 0.8. Street names are optional for formats that use blocks. Otherwise the most specific usable locality is shown, or **Location unavailable** when none is available or the lookup fails. Results carry the provider's data-source attribution. **Powered by Geoapify** is displayed with a provider link. The temporary per-process cache is scoped by company and coordinate pair. Positive results expire after 24 hours, valid no-results after one hour, and transport or quota failures are not cached.
 
-The [public Nominatim policy](https://operations.osmfoundation.org/policies/nominatim/) caps the combined traffic of the application at one request per second. The production guard-location and Panic Alert paths currently reach the public service independently. In the before-and-after synthetic comparison, a guard movement and a Panic Alert from different uncached points start two requests within the same second. A limiter in Last Patrol alone cannot enforce the combined limit. This candidate therefore rejects public OpenStreetMap endpoints for Last Patrol and leaves the existing guard and Panic paths intact.
+## Free-plan smoke test
 
-For separate review, one option is to route all requests to the public provider through a shared coordinator, validate if each use is allowed by its policy, and verify that deferral or failure has no impact on incident creation or dispatch. A distinct approved endpoint dedicated to Last Patrol would avoid adding its traffic to the legacy public quota. Neither configuration is enabled by this change.
+With the test key supplied securely to a local process, run `node scripts/verify-patrol-geoapify.js`. It submits up to four known public coordinates using the same Backend handler and fixed EU endpoint. PostgreSQL is simulated for this command. Its output contains only selected public response fields and the mapped Scan Location value. It never writes the key, request URL or headers to output. Keep this smoke test separate from ordinary CI.
+
+| Point | Coverage |
+| --- | --- |
+| Acropolis Museum | Greek address formatting |
+| British Museum | UK address formatting |
+| Tokyo Tower | Japanese address or locality formatting |
+| Pen y Fan summit | Rural fallback |
+
+Use the [Geoapify reverse API documentation](https://apidocs.geoapify.com/docs/geocoding/reverse-geocoding/) and [Free plan limits and attribution](https://www.geoapify.com/pricing/index.html) for review.
