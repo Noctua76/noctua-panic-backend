@@ -43,6 +43,12 @@ const {
   generateRandomPatrolsForCurrentLocalDay,
 } = require("./patrol/random-patrols");
 const { PATROL_TIMING } = require("./patrol/lifecycle");
+const { createPatrolScanLocation } = require("./patrol/scan-location");
+const patrolScanLocation = createPatrolScanLocation({
+  pool,
+  enabled: process.env.PATROL_SCAN_GEOAPIFY_ENABLED === "true",
+  apiKey: process.env.PATROL_SCAN_GEOAPIFY_API_KEY,
+});
 const { createShiftReportsRouter } = require("./reports/shift-reports");
 const { createShiftReportVideoRuntime } = require("./reports/video/routes");
 const { createSupabaseGuardReportsStorage } = require("./storage/supabase-storage");
@@ -8000,6 +8006,12 @@ app.use(createRandomPatrolRouter({
   requireAllPermissions: dashboardRbac.requireAllPermissions,
 }));
 
+app.get("/patrols/sites/:siteId/scans/:scanId/location",
+  requireAuth,
+  dashboardRbac.requirePermission("patrols.view"),
+  patrolScanLocation.handle
+);
+
 const shiftReportVideo = createShiftReportVideoRuntime({
   requireAuth, requireGuardAuth,
   keysFactory: () => questionnaireRuntime.service().keys,
@@ -12315,17 +12327,12 @@ app.get("/patrols/sites", requireAuth, async (req, res) => {
           COUNT(DISTINCT pp.id) FILTER (
             WHERE pp.qr_token IS NOT NULL
               AND pp.active = true
-          )::int AS generated_qrs,
-
-          MAX(pl.patrol_time) AS last_patrol
+          )::int AS generated_qrs
 
         FROM sites s
 
         LEFT JOIN patrol_points pp
           ON pp.site_id = s.id
-
-                LEFT JOIN patrol_logs pl
-          ON pl.site_id = s.id
 
         WHERE s.status <> 'archived' AND s.company_id = $2
         GROUP BY
@@ -12339,12 +12346,15 @@ app.get("/patrols/sites", requireAuth, async (req, res) => {
             last_patrol_details AS (
         SELECT DISTINCT ON (pl.site_id)
           pl.site_id,
+          pl.id AS last_patrol_id,
+          pl.patrol_time AS last_patrol,
           pp.point_name AS last_patrol_point,
           g.full_name AS last_patrol_guard,
           pl.accuracy AS last_patrol_accuracy,
 pl.latitude AS last_patrol_latitude,
 pl.longitude AS last_patrol_longitude
         FROM patrol_logs pl
+        JOIN site_summary summary ON summary.site_id = pl.site_id
 
         LEFT JOIN patrol_points pp
           ON pp.id = pl.point_id
@@ -12352,7 +12362,8 @@ pl.longitude AS last_patrol_longitude
         LEFT JOIN guards g
           ON g.id = pl.guard_id
 
-        ORDER BY pl.site_id, pl.patrol_time DESC
+        WHERE pl.patrol_time IS NOT NULL
+        ORDER BY pl.site_id, pl.patrol_time DESC, pl.id DESC
       ),
 
       recurring_next AS (
@@ -12552,6 +12563,8 @@ END,
 
             SELECT
         ss.*,
+        lpd.last_patrol_id,
+        lpd.last_patrol,
         lpd.last_patrol_point,
         lpd.last_patrol_guard,
         lpd.last_patrol_accuracy,
@@ -12604,6 +12617,7 @@ END AS patrol_status,
     res.json({
       status: "ok",
       sites: result.rows,
+      scan_location_enabled: patrolScanLocation.enabled,
       archived_history_sites: (await pool.query(`SELECT id AS site_id,site_code,name AS site_name,location AS site_location,status AS site_status
         FROM sites WHERE company_id=$1 AND status='archived' ORDER BY id`,[req.auth.effective_company_id])).rows,
     });
