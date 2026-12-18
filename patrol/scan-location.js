@@ -5,6 +5,7 @@ const CACHE_MS = 24 * 60 * 60 * 1000;
 const NEGATIVE_CACHE_MS = 60 * 60 * 1000;
 const GEOAPIFY_REVERSE_URL = "https://api-eu.geoapify.com/v1/geocode/reverse";
 const MAX_ADDRESS_DISTANCE_METERS = 75;
+const MAX_UNSCORED_ADDRESS_DISTANCE_METERS = 25;
 const MIN_ADDRESS_CONFIDENCE = 0.8;
 
 const FIND_SCAN = `
@@ -31,7 +32,8 @@ function text(value) {
 }
 
 function dataSource(source) {
-  if (text(source?.sourcename).toLowerCase() === "openstreetmap") {
+  const name = text(source?.sourcename).toLowerCase();
+  if (name === "openstreetmap") {
     return { label: "© OpenStreetMap contributors", url: "https://www.openstreetmap.org/copyright" };
   }
   const label = text(source?.attribution) || text(source?.sourcename);
@@ -40,7 +42,7 @@ function dataSource(source) {
     const url = new URL(text(source?.url));
     if (url.protocol === "https:" && !url.username && !url.password && !url.search) return { label, url: url.href };
   } catch { /* An attribution can be published as plain text. */ }
-  return { label, url: null };
+  return { label, url: name === "openaddresses" ? "https://openaddresses.io/" : null };
 }
 
 function formatLocation(result) {
@@ -48,10 +50,13 @@ function formatLocation(result) {
   const formatted = text(result.formatted);
   const { distance, result_type: resultType } = result;
   const confidence = result.rank?.confidence;
+  const precise = confidence == null
+    ? distance <= MAX_UNSCORED_ADDRESS_DISTANCE_METERS
+    : Number.isFinite(confidence) && confidence >= MIN_ADDRESS_CONFIDENCE && confidence <= 1;
   if (formatted && text(result.housenumber) &&
       ["building", "amenity"].includes(resultType) &&
       Number.isFinite(distance) && distance >= 0 && distance <= MAX_ADDRESS_DISTANCE_METERS &&
-      Number.isFinite(confidence) && confidence >= MIN_ADDRESS_CONFIDENCE && confidence <= 1) {
+      precise) {
     return { kind: "address", label: formatted, source: dataSource(result.datasource) };
   }
   const area = ["suburb", "neighbourhood", "quarter", "district", "borough",

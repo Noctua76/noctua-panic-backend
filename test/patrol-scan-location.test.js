@@ -84,7 +84,18 @@ test("the formatted address is preserved when a country's address does not have 
   assert.deepEqual((await (await read()).json()).location, { kind: "address", label: formatted, source: osmCredit });
 });
 
-test("only nearby high-confidence building or amenity results with an address number are shown as addresses", async (t) => {
+test("Geoapify reverse results without a confidence score can use a numbered address within 25 meters", async (t) => {
+  const datasource = { sourcename: "openaddresses", attribution: "© OpenAddresses contributors" };
+  const result = { ...building, rank: { popularity: 6.9 }, datasource };
+  const { read: readClose } = await fixture(t, { results: [{ ...result, distance: 25 }] });
+  assert.deepEqual((await (await readClose()).json()).location, {
+    kind: "address", label: building.formatted, source: { label: datasource.attribution, url: "https://openaddresses.io/" },
+  });
+  const { read: readFar } = await fixture(t, { results: [{ ...result, distance: 26 }] });
+  assert.equal((await (await readFar()).json()).location.kind, "area");
+});
+
+test("incomplete, distant, low-confidence or street-level results fall back to an area", async (t) => {
   for (const change of [{ housenumber: "" }, { distance: 76 }, { distance: null },
     { rank: { confidence: 0.79 } }, { result_type: "street" }]) {
     const { read } = await fixture(t, { results: [{ ...building, ...change, municipality: "Synthetic Municipality" }] });
