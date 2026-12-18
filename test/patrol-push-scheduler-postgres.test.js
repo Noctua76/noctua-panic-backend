@@ -52,9 +52,9 @@ test('actual patrol push scheduler SQL: production schema, all patrol types and 
       (5,3,'Paused Company Site','active',1,'CCC-001');
       INSERT INTO guards(id,site_id,full_name,username) SELECT id,id,'Synthetic Guard '||id,'synthetic.push.'||id FROM sites;
       INSERT INTO patrol_points(id,site_id,point_name) SELECT id,id,'Synthetic Point '||id FROM sites;`);
-    await pool.query(`INSERT INTO guard_sessions(id,guard_id,site_id,login_time,last_heartbeat,scheduled_shift_start,scheduled_shift_end)
+    await pool.query(`INSERT INTO guard_sessions(id,guard_id,site_id,login_time,last_heartbeat,scheduled_shift_start,scheduled_shift_end,scheduled_shift_start_at,scheduled_shift_end_at,scheduled_shift_timezone)
       SELECT s.id,s.id,s.id,(NOW() AT TIME ZONE c.timezone)-INTERVAL '1 hour',NOW(),
-        (NOW() AT TIME ZONE c.timezone)-INTERVAL '1 hour',(NOW() AT TIME ZONE c.timezone)+INTERVAL '2 hours'
+        (NOW() AT TIME ZONE c.timezone)-INTERVAL '1 hour',(NOW() AT TIME ZONE c.timezone)+INTERVAL '2 hours',NOW()-INTERVAL '1 hour',NOW()+INTERVAL '2 hours',c.timezone
       FROM sites s JOIN companies c ON c.id=s.company_id;
       INSERT INTO patrol_schedules(id,site_id,patrol_point_id,schedule_type,active,start_time,interval_hours,created_at)
       SELECT s.id*10+1,s.id,s.id,'recurring',true,((NOW() AT TIME ZONE c.timezone)+INTERVAL '5 minutes')::time,24,NOW()-INTERVAL '2 days'
@@ -74,6 +74,9 @@ test('actual patrol push scheduler SQL: production schema, all patrol types and 
     await pool.query(fs.readFileSync(path.join(root, 'database/2026-12-11-archived-site-operational-boundary.sql'), 'utf8'));
     const context = {
       patrolPushSchedulerRunning: false, PATROL_TIMING,
+      ...require('../operations/guard-shift-clock'),
+      ...require('../patrol/recurring-slots'),
+      ...require('../patrol/occurrence-window'),
       pool: { query: async (...args) => { queries.push(args[0]); dueSql = args[0]; return pool.query(...args); } },
       sendPatrolReminderPushIfNeeded: async value => { reminders.push(value); return { status: 'sent' }; },
       systemStatusService: { recordPatrolSchedulerRun: async value => { telemetry.push(value); } },
@@ -112,8 +115,8 @@ test('actual patrol push scheduler SQL: production schema, all patrol types and 
       assert.deepEqual(identity((await pool.query(dueSql)).rows), expected, 'no cross-company random occurrence is added');
       verified.companyMismatch = true;
       const due = (await pool.query(dueSql)).rows.filter(r => r.site_id === 1);
-      for (const row of due) await pool.query(`INSERT INTO patrol_logs(site_id,guard_id,session_id,point_id,schedule_id,schedule_type,scheduled_at,random_occurrence_id,completion_status)
-        VALUES(1,1,1,1,$1,$2,$3,$4,'completed')`, [row.schedule_type === 'random' ? null : row.schedule_id,
+      for (const row of due) await pool.query(`INSERT INTO patrol_logs(site_id,guard_id,session_id,point_id,schedule_id,schedule_type,scheduled_at,random_occurrence_id,completion_status,patrol_time)
+        VALUES(1,1,1,1,$1,$2,$3,$4,'completed',NOW())`, [row.schedule_type === 'random' ? null : row.schedule_id,
         row.schedule_type,row.scheduled_at,row.schedule_type === 'random' ? row.schedule_id : null]);
       assert.deepEqual(identity((await pool.query(dueSql)).rows), expected.filter(value => !value.startsWith('1:')));
       verified.completedSuppression = true;

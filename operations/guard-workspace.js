@@ -1,3 +1,4 @@
+const { shiftInstant } = require("./guard-shift-clock");
 const PAGE_SIZE = 20;
 const ASSIGNMENT_REASON = 'Multiple eligible guard sessions';
 const workspaceError = (status, code) => Object.assign(new Error(code), {status, code});
@@ -6,11 +7,11 @@ const workspaceError = (status, code) => Object.assign(new Error(code), {status,
 const reviewGroups = (where) => `
  SELECT p.company_id,p.site_id,p.guard_id,p.session_id,min(p.guard_name) AS guard_name,min(p.site_name) AS site_name,
    p.scheduled_shift_start::text AS shift_start,p.scheduled_shift_end::text AS shift_end,p.timezone,
-   p.scheduled_shift_end AT TIME ZONE p.timezone AS shift_end_at,COUNT(*)::int AS patrol_count,
+   MAX(${shiftInstant('gs', 'end')}) AS shift_end_at,COUNT(*)::int AS patrol_count,
    md5(jsonb_build_array(p.scheduled_shift_start,p.scheduled_shift_end,p.timezone,
      jsonb_agg(jsonb_build_array(p.history_id,p.source_key,p.schedule_id,p.schedule_type,p.random_occurrence_id,p.point_id,
        p.scheduled_at AT TIME ZONE 'UTC',p.missed_at AT TIME ZONE 'UTC') ORDER BY p.history_id))::text) AS revision
- FROM guard_ops_shift_review_patrols p WHERE ${where}
+ FROM guard_ops_shift_review_patrols p JOIN guard_sessions gs ON gs.id=p.session_id WHERE ${where}
  GROUP BY p.company_id,p.site_id,p.guard_id,p.session_id,p.scheduled_shift_start,p.scheduled_shift_end,p.timezone`;
 
 const currentReviews = `WITH groups AS (${reviewGroups('p.company_id=$1')}), pending AS MATERIALIZED (

@@ -1,3 +1,4 @@
+const { shiftInstant } = require("../operations/guard-shift-clock");
 const crypto = require("crypto");
 const express = require("express");
 const multer = require("multer");
@@ -284,7 +285,7 @@ function createShiftReportsRouter({ pool, requireAuth, requireGuardAuth, storage
          JOIN companies c ON c.id = s.company_id
          WHERE gs.id = $1 AND gs.guard_id = $2 AND gs.site_id = $3
            AND s.company_id = $4 AND gs.logout_time IS NULL
-           AND (gs.scheduled_shift_end IS NULL OR gs.scheduled_shift_end > (NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens')))
+           AND (gs.scheduled_shift_end IS NULL OR ${shiftInstant("gs", "end")} > NOW())
          FOR UPDATE`,
         [guard.session_id, guard.guard_id, guard.site_id, guard.company_id]
       );

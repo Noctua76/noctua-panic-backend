@@ -177,8 +177,8 @@ test("guard board and histories suppress inactive recurring, manual and random p
     server.indexOf('"/guard/patrols/board"'),
     server.indexOf("// ==========================\n// Push Notifications")
   );
-  assert.match(board, /GREATEST\([\s\S]*scheduled_shift_start[\s\S]*MAX\(ended_at AT TIME ZONE/);
-  assert.equal((board.match(/is_company_operational_at/g) || []).length >= 4, true);
+  assert.match(board, /WHERE timing.scheduled_instant >= ow.starts_at AND timing.scheduled_instant < ow.ends_at\s+[ \t]*AND is_company_operational_at\(\$7::int, pi.scheduled_at, pi.source_zone\)/);
+  assert.match(board, /WHERE pl.guard_id = \$1 AND pl.site_id = \$2\s+[ \t]*AND is_company_operational_at/);
 
   const missed = server.slice(
     server.indexOf('app.get("/patrols/missed-history"'),

@@ -1,3 +1,4 @@
+const { shiftContains } = require("./guard-shift-clock");
 const { readOnly, STALE_MS } = require("./guard-operational");
 const { analyticsRoute, analyticsError } = require("./site-analytics-access");
 
@@ -80,9 +81,7 @@ async function loadSiteAnalyticsPatrols(pool, companyId, siteId, days) {
                       SELECT gs.id, gs.guard_id FROM guard_sessions gs
                       JOIN guards g ON g.id=gs.guard_id AND g.access_mode='standard'
                       JOIN sites owned ON owned.id=g.site_id AND owned.company_id=o.company_id
-                      WHERE gs.site_id=o.site_id AND gs.scheduled_shift_start IS NOT NULL
-                        AND gs.scheduled_shift_end>gs.scheduled_shift_start
-                        AND tsrange(gs.scheduled_shift_start,GREATEST(gs.scheduled_shift_start,gs.scheduled_shift_end),'[)') @> o.local_at
+                      WHERE gs.site_id=o.site_id AND ${shiftContains("gs", "o.scheduled_at")}
                       LIMIT 2
                     ) candidates_owner
                     HAVING COUNT(*)=1 AND BOOL_AND(id=ob.session_id AND guard_id=ob.guard_id)

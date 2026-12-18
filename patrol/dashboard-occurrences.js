@@ -1,4 +1,7 @@
 const { PATROL_TIMING } = require("./lifecycle");
+const { shiftInstant } = require("../operations/guard-shift-clock");
+const { recurringSlots } = require("./recurring-slots");
+const { scanOpensAt, scanClosesAt, occurrenceStatus, matchesPatrolCompletion } = require("./occurrence-window");
 
 const PATROL_TYPE_LABELS = Object.freeze({
   recurring: "Routine Patrol",
@@ -64,17 +67,14 @@ function dashboardOccurrenceCtes({ today = false, live = false, onlyRandom = fal
     JOIN patrol_schedules ps ON ps.site_id = b.site_id AND ps.schedule_type = 'recurring'
     JOIN patrol_points pp ON pp.id = ps.patrol_point_id AND pp.site_id = b.site_id AND pp.active
     CROSS JOIN LATERAL (
-      SELECT (ps.created_at AT TIME ZONE b.timezone)::date + ps.start_time AS anchor,
-        make_interval(hours => ps.interval_hours) AS cadence
+      SELECT (ps.created_at AT TIME ZONE b.timezone)::date + ps.start_time AS anchor
     ) seed
-    CROSS JOIN LATERAL generate_series(
-      seed.anchor + GREATEST(0, CEIL(
-        EXTRACT(EPOCH FROM (b.from_date::timestamp - seed.anchor)) /
-        NULLIF(EXTRACT(EPOCH FROM seed.cadence), 0)
-      ))::double precision * seed.cadence,
-      COALESCE(b.to_date + INTERVAL '1 day' - INTERVAL '1 microsecond', b.as_of AT TIME ZONE b.timezone),
-      CASE WHEN ps.interval_hours > 0 THEN seed.cadence END
-    ) AS slot(scheduled_local)
+    CROSS JOIN LATERAL ${recurringSlots(
+      "seed.anchor",
+      "ps.interval_hours",
+      "b.from_date",
+      "COALESCE(b.to_date + INTERVAL '1 day', (b.as_of AT TIME ZONE b.timezone) + INTERVAL '1 microsecond')"
+    )} AS slot(scheduled_local)
     WHERE ps.active AND ($3::int IS NULL OR pp.id = $3)
 
     UNION ALL
@@ -110,7 +110,7 @@ function dashboardOccurrenceCtes({ today = false, live = false, onlyRandom = fal
       SELECT p.*, b.company_id, b.site_name, b.site_location, b.timezone, b.as_of,
         timing.scheduled_instant,
         timing.scheduled_instant + INTERVAL '${PATROL_TIMING.missedAfterMinutes} minutes' AS normal_deadline,
-        owner.guard_session_id, owner.guard_name, owner.scheduled_shift_start, owner.scheduled_shift_end
+        owner.guard_session_id, owner.guard_name, owner.scheduled_shift_start, owner.scheduled_shift_end, owner.shift_end_at
       FROM patrol_candidates p
       JOIN patrol_bounds b USING (site_id)
       CROSS JOIN LATERAL (
@@ -118,13 +118,13 @@ function dashboardOccurrenceCtes({ today = false, live = false, onlyRandom = fal
       ) timing
       LEFT JOIN LATERAL (
         SELECT gs.id AS guard_session_id, g.full_name AS guard_name,
-          gs.scheduled_shift_start, gs.scheduled_shift_end
+          gs.scheduled_shift_start, gs.scheduled_shift_end, ${shiftInstant("gs", "end")} AS shift_end_at
         FROM guard_sessions gs
         JOIN guards g ON g.id = gs.guard_id AND g.access_mode = 'standard'
         WHERE gs.site_id = p.site_id
-          AND gs.scheduled_shift_end > gs.scheduled_shift_start
-          AND timing.scheduled_instant >= gs.scheduled_shift_start AT TIME ZONE b.timezone
-          AND timing.scheduled_instant < gs.scheduled_shift_end AT TIME ZONE b.timezone
+          AND ${shiftInstant("gs", "end")} > ${shiftInstant("gs", "start")}
+          AND timing.scheduled_instant >= ${shiftInstant("gs", "start")}
+          AND timing.scheduled_instant < ${shiftInstant("gs", "end")}
         ORDER BY gs.login_time DESC, gs.id DESC
         LIMIT 1
       ) owner ON TRUE
@@ -140,12 +140,10 @@ function dashboardOccurrenceCtes({ today = false, live = false, onlyRandom = fal
         ${localTimestamp("w.scheduled_instant", "w.timezone")} AS scheduled_at_display,
         CASE
           WHEN log.id IS NOT NULL THEN ${logCompletion("log")}
-          WHEN w.as_of >= LEAST(w.normal_deadline, w.scheduled_shift_end AT TIME ZONE w.timezone) THEN 'missed'
-          WHEN w.as_of >= w.scheduled_instant THEN 'overdue'
-          WHEN w.as_of >= w.scheduled_instant - INTERVAL '${PATROL_TIMING.scanOpenMinutesBefore} minutes' THEN 'due_soon'
-          ELSE 'scheduled'
+          ELSE ${occurrenceStatus("w.as_of", "w.scheduled_instant", scanOpensAt("w.scheduled_instant"),
+            scanClosesAt("w.scheduled_instant", "w.shift_end_at"))}
         END AS status,
-        CASE WHEN w.scheduled_shift_end AT TIME ZONE w.timezone < w.normal_deadline THEN 'shift_end' END AS missed_reason,
+        CASE WHEN w.shift_end_at < w.normal_deadline THEN 'shift_end' END AS missed_reason,
         log.id AS patrol_log_id, ${isoUtc("log.patrol_time AT TIME ZONE 'UTC'")} AS completed_at,
         log.completion_status, log.delay_minutes, log.guard_name AS completed_by
       FROM patrol_windows w
@@ -153,14 +151,8 @@ function dashboardOccurrenceCtes({ today = false, live = false, onlyRandom = fal
         SELECT pl.id, pl.patrol_time, pl.completion_status, pl.delay_minutes, g.full_name AS guard_name
         FROM patrol_logs pl
         LEFT JOIN guards g ON g.id = pl.guard_id AND g.site_id = pl.site_id
-        WHERE pl.site_id = w.site_id AND pl.point_id = w.point_id AND pl.patrol_time IS NOT NULL
-          AND (
-            (w.schedule_type = 'random' AND pl.random_occurrence_id = w.random_occurrence_id)
-            OR (w.schedule_type <> 'random' AND pl.random_occurrence_id IS NULL
-              AND pl.schedule_id = w.schedule_id
-              AND COALESCE(pl.schedule_type, w.schedule_type) = w.schedule_type
-              AND (w.schedule_type = 'manual' OR pl.scheduled_at = w.scheduled_local))
-          )
+        WHERE pl.site_id = w.site_id AND pl.point_id = w.point_id
+          AND ${matchesPatrolCompletion("pl", "w.schedule_type", "w.schedule_id", "w.scheduled_local", "w.random_occurrence_id")}
         ORDER BY pl.patrol_time DESC, pl.id DESC
         LIMIT 1
       ) log ON TRUE
