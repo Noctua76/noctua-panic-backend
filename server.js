@@ -9905,10 +9905,15 @@ app.get(
         SELECT $1::int AS guard_id, $2::int AS session_id, $3::int AS site_id,
           $5::timestamptz AS shift_start_at, $6::timestamptz AS shift_end_at
       ),
+      latest_reactivation AS (
+        SELECT MAX(ended_at) AS resumed_at FROM company_inactive_intervals
+        WHERE company_id = $7::int AND ended_at IS NOT NULL
+      ),
       operational_window AS (
         SELECT
-          CASE WHEN shift_end_at > shift_start_at THEN shift_start_at
-            ELSE date_trunc('day', NOW() AT TIME ZONE $4::text) AT TIME ZONE $4::text END AS starts_at,
+          GREATEST(CASE WHEN shift_end_at > shift_start_at THEN shift_start_at
+            ELSE date_trunc('day', NOW() AT TIME ZONE $4::text) AT TIME ZONE $4::text END,
+            (SELECT resumed_at FROM latest_reactivation)) AS starts_at,
           CASE WHEN shift_end_at > shift_start_at THEN shift_end_at
             ELSE ((NOW() AT TIME ZONE $4::text)::date + INTERVAL '1 day') AT TIME ZONE $4::text END AS ends_at,
           CASE WHEN shift_end_at > shift_start_at THEN shift_end_at END AS shift_ends_at
@@ -10080,7 +10085,10 @@ app.get(
   WHERE pl.guard_id = $1 AND pl.site_id = $2
     AND is_company_operational_at($5::int, pl.scheduled_at, COALESCE(rpd.timezone, $6::text))
     AND CASE WHEN $4::timestamptz > $3::timestamptz THEN
-      (pl.scheduled_at AT TIME ZONE COALESCE(rpd.timezone, $6::text)) >= $3::timestamptz
+      (pl.scheduled_at AT TIME ZONE COALESCE(rpd.timezone, $6::text)) >= GREATEST(
+        $3::timestamptz,
+        (SELECT MAX(ended_at) FROM company_inactive_intervals WHERE company_id = $5::int)
+      )
       AND (pl.scheduled_at AT TIME ZONE COALESCE(rpd.timezone, $6::text)) < $4::timestamptz
     ELSE pl.patrol_time >= NOW() - INTERVAL '24 hours' END
   ORDER BY pl.patrol_time DESC

@@ -177,6 +177,7 @@ test("guard board and histories suppress inactive recurring, manual and random p
     server.indexOf('"/guard/patrols/board"'),
     server.indexOf("// ==========================\n// Push Notifications")
   );
+  assert.match(board, /GREATEST\(CASE WHEN shift_end_at > shift_start_at THEN shift_start_at[\s\S]*SELECT resumed_at FROM latest_reactivation/);
   assert.match(board, /WHERE timing.scheduled_instant >= ow.starts_at AND timing.scheduled_instant < ow.ends_at\s+[ \t]*AND is_company_operational_at\(\$7::int, pi.scheduled_at, pi.source_zone\)/);
   assert.match(board, /WHERE pl.guard_id = \$1 AND pl.site_id = \$2\s+[ \t]*AND is_company_operational_at/);
 
