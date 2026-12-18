@@ -167,6 +167,7 @@ test("reactivation closes the canonical inactive interval without restoring sess
 });
 
 test("guard board and histories suppress inactive recurring, manual and random patrols", () => {
+  const { MISSED_PATROLS_SQL, RANDOM_PATROLS_SQL } = require("../patrol/dashboard-occurrences");
   const root = path.join(__dirname, "..");
   const server = fs.readFileSync(path.join(root, "server.js"), "utf8");
   const corrections = fs.readFileSync(path.join(root, "patrol/corrections.js"), "utf8");
@@ -183,8 +184,11 @@ test("guard board and histories suppress inactive recurring, manual and random p
     server.indexOf('app.get("/patrols/missed-history"'),
     server.indexOf('"/patrols/manual-history"')
   );
-  assert.equal((missed.match(/is_company_operational_at/g) || []).length, 3);
+  assert.match(missed, /pool\.query\(MISSED_PATROLS_SQL/);
+  assert.match(MISSED_PATROLS_SQL, /UNION ALL[\s\S]*'manual'[\s\S]*UNION ALL[\s\S]*'random'/);
+  assert.match(MISSED_PATROLS_SQL, /FROM patrol_candidates p[\s\S]*AND is_company_operational_at\(b.company_id, p.scheduled_local, p.source_zone\)/);
   assert.equal((corrections.match(/is_company_operational_at/g) || []).length >= 7, true);
   assert.match(randomPatrols, /company_inactive_intervals/);
-  assert.match(randomPatrols, /is_company_operational_at\([\s\S]*rpo\.scheduled_at/);
+  assert.match(randomPatrols, /pool\.query\(RANDOM_PATROLS_SQL/);
+  assert.match(RANDOM_PATROLS_SQL, /rpo\.scheduled_at AS scheduled_local[\s\S]*is_company_operational_at\(b.company_id, p.scheduled_local, p.source_zone\)/);
 });

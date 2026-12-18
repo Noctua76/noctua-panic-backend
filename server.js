@@ -43,6 +43,7 @@ const {
   generateRandomPatrolsForCurrentLocalDay,
 } = require("./patrol/random-patrols");
 const { PATROL_TIMING } = require("./patrol/lifecycle");
+const { PATROL_SITES_SQL, MISSED_PATROLS_SQL, COMPLETED_PATROLS_SQL, PATROL_TYPE_LABELS } = require("./patrol/dashboard-occurrences");
 const { createPatrolScanLocation } = require("./patrol/scan-location");
 const patrolScanLocation = createPatrolScanLocation({
   pool,
@@ -12311,324 +12312,34 @@ app.get(
 
 app.get("/patrols/sites", requireAuth, async (req, res) => {
   try {
-    const tenantBypass = false;
-
-    const result = await pool.query(`
-      WITH site_summary AS (
-        SELECT
-          s.id AS site_id,
-          s.site_code,
-          s.name AS site_name,
-          s.location AS site_location,
-          s.status AS site_status,
-
-          COUNT(DISTINCT pp.id) FILTER (WHERE pp.active = true)::int AS active_points,
-
-          COUNT(DISTINCT pp.id) FILTER (
-            WHERE pp.qr_token IS NOT NULL
-              AND pp.active = true
-          )::int AS generated_qrs
-
-        FROM sites s
-
-        LEFT JOIN patrol_points pp
-          ON pp.site_id = s.id
-
-        WHERE s.status <> 'archived' AND s.company_id = $2
-        GROUP BY
-          s.id,
-          s.site_code,
-          s.name,
-          s.location,
-          s.status
-      ),
-
-            last_patrol_details AS (
-        SELECT DISTINCT ON (pl.site_id)
-          pl.site_id,
-          pl.id AS last_patrol_id,
-          pl.patrol_time AS last_patrol,
-          pp.point_name AS last_patrol_point,
-          g.full_name AS last_patrol_guard,
-          pl.accuracy AS last_patrol_accuracy,
-pl.latitude AS last_patrol_latitude,
-pl.longitude AS last_patrol_longitude
-        FROM patrol_logs pl
-        JOIN site_summary summary ON summary.site_id = pl.site_id
-
-        LEFT JOIN patrol_points pp
-          ON pp.id = pl.point_id
-
-        LEFT JOIN guards g
-          ON g.id = pl.guard_id
-
-        WHERE pl.patrol_time IS NOT NULL
-        ORDER BY pl.site_id, pl.patrol_time DESC, pl.id DESC
-      ),
-
-      recurring_next AS (
-  SELECT
-    ps.site_id,
-    ps.patrol_point_id AS point_id,
-    pp.point_name,
-    'recurring' AS schedule_type,
-    COALESCE(c.timezone, 'Europe/Athens') AS timezone,
-    gs.expected_slot AS scheduled_at
-  FROM patrol_schedules ps
-
-  LEFT JOIN patrol_points pp
-    ON pp.id = ps.patrol_point_id
-  INNER JOIN sites schedule_site ON schedule_site.id = ps.site_id
-  INNER JOIN companies c ON c.id = schedule_site.company_id
-
-  CROSS JOIN LATERAL (
-  SELECT
-    (
-      (ps.created_at AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))::date
-      + ps.start_time
-    ) AS anchor_time,
-
-    (NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))::date AS day_start,
-
-    (
-      (NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))::date
-      + INTERVAL '1 day'
-    ) AS day_end
-) w
-
-CROSS JOIN LATERAL generate_series(
-  w.anchor_time,
-  w.anchor_time + INTERVAL '365 days',
-  (ps.interval_hours || ' hours')::interval
-) AS gs(expected_slot)
-
-  WHERE ps.schedule_type = 'recurring'
-    AND ps.active = true
-    AND schedule_site.status <> 'archived' AND schedule_site.company_id=$2
-    AND pp.active = true
-    AND ps.start_time IS NOT NULL
-    AND ps.interval_hours IS NOT NULL
-    AND is_company_operational_at(
-      c.id,
-      gs.expected_slot,
-      COALESCE(c.timezone, 'Europe/Athens')
-    )
-    AND gs.expected_slot >= w.day_start
-AND gs.expected_slot < w.day_end
-),
-
-      manual_next AS (
-        SELECT
-          ps.site_id,
-          ps.patrol_point_id AS point_id,
-          pp.point_name,
-          'manual' AS schedule_type,
-          COALESCE(c.timezone, 'Europe/Athens') AS timezone,
-          (ps.scheduled_date::timestamp + ps.scheduled_time) AS scheduled_at
-        FROM patrol_schedules ps
-
-        LEFT JOIN patrol_points pp
-          ON pp.id = ps.patrol_point_id
-        INNER JOIN sites schedule_site ON schedule_site.id = ps.site_id
-        INNER JOIN companies c ON c.id = schedule_site.company_id
-
-        WHERE ps.schedule_type = 'manual'
-          AND is_company_operational_at(
-            c.id,
-            ps.scheduled_date + ps.scheduled_time,
-            COALESCE(c.timezone, 'Europe/Athens')
-          )
-  AND ps.active = true
-    AND schedule_site.status <> 'archived' AND schedule_site.company_id=$2
-  AND ps.scheduled_date =
-      (NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))::date
-      ),
-
-      random_next AS (
-        SELECT
-          rpo.site_id,
-          rpo.patrol_point_id AS point_id,
-          pp.point_name,
-          'random' AS schedule_type,
-          rpd.timezone,
-          rpo.scheduled_at
-        FROM random_patrol_occurrences rpo
-        INNER JOIN random_patrol_days rpd ON rpd.id = rpo.random_patrol_day_id
-        INNER JOIN patrol_points pp ON pp.id = rpo.patrol_point_id AND pp.active = TRUE
-        WHERE EXISTS(SELECT 1 FROM sites rs WHERE rs.id=rpo.site_id AND rs.company_id=$2 AND rs.status <> 'archived')
-          AND rpd.local_date = (NOW() AT TIME ZONE rpd.timezone)::date
-          AND is_company_operational_at(
-            rpo.company_id,
-            rpo.scheduled_at,
-            rpd.timezone
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM patrol_logs pl WHERE pl.random_occurrence_id = rpo.id
-          )
-      ),
-
-      upcoming AS (
-        SELECT * FROM recurring_next
-        WHERE scheduled_at IS NOT NULL
-
-        UNION ALL
-
-        SELECT * FROM manual_next
-        WHERE scheduled_at IS NOT NULL
-
-        UNION ALL
-
-        SELECT * FROM random_next
-        WHERE scheduled_at IS NOT NULL
-      ),
-
-      site_next AS (
-  SELECT DISTINCT ON (site_id)
-    site_id,
-    point_id AS next_patrol_point_id,
-    point_name AS next_patrol_point,
-    schedule_type AS next_patrol_type,
-    timezone AS next_timezone,
-    scheduled_at AS next_patrol
-  FROM upcoming
-  WHERE
-  scheduled_at >= (NOW() AT TIME ZONE timezone)
-  ORDER BY site_id, scheduled_at ASC
-),
-
-      upcoming_json AS (
-  SELECT
-    u.site_id,
-    json_agg(
-      json_build_object(
-        'point_id', u.point_id,
-        'point_name', u.point_name,
-        'schedule_type', u.schedule_type,
-        'scheduled_at',
-          to_char(
-            (u.scheduled_at AT TIME ZONE u.timezone) AT TIME ZONE 'UTC',
-            'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
-          ),
-        'status',
-  CASE
-  WHEN u.scheduled_at + INTERVAL '2 hours' <= (NOW() AT TIME ZONE u.timezone)
-    THEN 'missed'
-
-  WHEN u.scheduled_at < (NOW() AT TIME ZONE u.timezone)
-    THEN 'overdue'
-
-  WHEN u.scheduled_at <= (NOW() AT TIME ZONE u.timezone) + INTERVAL '5 minutes'
-    THEN 'due_soon'
-
-  ELSE 'scheduled'
-END,
-        'assigned_guard', gs_guard.full_name,
-        'guard_session_login', gs.login_time,
-        'shift_label', '24/7 Coverage'
-      )
-      ORDER BY u.scheduled_at ASC
-    ) AS upcoming_patrols
-  FROM (
-    SELECT *
-    FROM upcoming
-    ORDER BY scheduled_at ASC
-  ) u
-
-  LEFT JOIN LATERAL (
-    SELECT
-      gs.guard_id,
-      gs.login_time
-    FROM guard_sessions gs
-    WHERE gs.site_id = u.site_id
-      AND gs.login_time <= u.scheduled_at
-      AND (
-        gs.logout_time IS NULL
-        OR gs.logout_time >= u.scheduled_at
-      )
-        AND EXISTS (
-  SELECT 1
-  FROM guards operational_guard
-  WHERE operational_guard.id = gs.guard_id
-    AND operational_guard.access_mode = 'standard'
-)
-    ORDER BY gs.login_time DESC
-    LIMIT 1
-  ) gs ON true
-
-  LEFT JOIN guards gs_guard
-    ON gs_guard.id = gs.guard_id
-
-  GROUP BY u.site_id
-)
-
-            SELECT
-        ss.*,
-        lpd.last_patrol_id,
-        lpd.last_patrol,
-        lpd.last_patrol_point,
-        lpd.last_patrol_guard,
-        lpd.last_patrol_accuracy,
-        lpd.last_patrol_latitude,
-        lpd.last_patrol_longitude,
-        CASE
-  WHEN sn.next_patrol IS NULL THEN NULL
-  ELSE to_char(
-    (sn.next_patrol AT TIME ZONE sn.next_timezone) AT TIME ZONE 'UTC',
-    'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
-  )
-END AS next_patrol,
-sn.next_patrol_point_id,
-sn.next_patrol_point,
-sn.next_patrol_type,
-
-        CASE
-  WHEN sn.next_patrol IS NULL THEN 'not_scheduled'
-  WHEN sn.next_patrol + INTERVAL '2 hours' <= (NOW() AT TIME ZONE sn.next_timezone) THEN 'missed'
-WHEN sn.next_patrol < (NOW() AT TIME ZONE sn.next_timezone) THEN 'overdue'
-WHEN sn.next_patrol <= (NOW() AT TIME ZONE sn.next_timezone) + INTERVAL '5 minutes' THEN 'due_soon'
-  ELSE 'scheduled'
-END AS patrol_status,
-
-        COALESCE(uj.upcoming_patrols, '[]'::json) AS upcoming_patrols
-
-            FROM site_summary ss
-
-      LEFT JOIN last_patrol_details lpd
-        ON lpd.site_id = ss.site_id
-
-      LEFT JOIN site_next sn
-        ON sn.site_id = ss.site_id
-
-      LEFT JOIN upcoming_json uj
-        ON uj.site_id = ss.site_id
-
-      WHERE
-  ss.active_points > 0
-  AND ($1::boolean IS FALSE AND EXISTS (
-    SELECT 1
-    FROM sites s
-    WHERE s.id = ss.site_id
-      AND s.company_id = $2
-  ))
-
-            ORDER BY ss.site_id ASC
-    `, [tenantBypass, req.auth.effective_company_id]);
-
+    const companyId = req.auth.effective_company_id;
+    const { rows } = await pool.query(PATROL_SITES_SQL, [companyId, null, null, null, null, null]);
+    const completedById = new Map((await attachCorrectionsToRows(
+      pool, rows.flatMap(site => site.completed_patrols),
+      row => `patrol-log-${row.id}`, row => row.display_status.toUpperCase()
+    )).map(row => [row.id, row]));
+    const archived = await pool.query(
+      `SELECT s.id AS site_id, s.site_code, s.name AS site_name, s.location AS site_location,
+        s.status AS site_status, COALESCE(NULLIF(c.timezone, ''), 'Europe/Athens') AS timezone,
+        COALESCE((SELECT json_agg(json_build_object('point_id', pp.id, 'point_name', pp.point_name)
+          ORDER BY pp.point_name, pp.id) FROM patrol_points pp WHERE pp.site_id = s.id), '[]'::json) AS patrol_points
+       FROM sites s JOIN companies c ON c.id = s.company_id
+       WHERE s.company_id = $1 AND s.status = 'archived' ORDER BY s.id`,
+      [companyId]
+    );
     res.json({
       status: "ok",
-      sites: result.rows,
+      sites: rows.map(site => ({
+        ...site,
+        completed_patrols: site.completed_patrols.map(row => completedById.get(row.id)),
+      })),
       scan_location_enabled: patrolScanLocation.enabled,
-      archived_history_sites: (await pool.query(`SELECT id AS site_id,site_code,name AS site_name,location AS site_location,status AS site_status
-        FROM sites WHERE company_id=$1 AND status='archived' ORDER BY id`,[req.auth.effective_company_id])).rows,
+      archived_history_sites: archived.rows,
     });
   } catch (err) {
-    console.error("Patrol sites load error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
-
-    res.status(500).json({
-      status: "error",
-      message: "Failed to load patrol sites",
-      detail: "The request could not be completed.",
-    });
+    console.error("Patrol sites load error:", { code: /^[0-9A-Z]{5}$/.test(err?.code || '') ? err.code : 'INTERNAL' });
+    res.status(500).json({ status: "error", message: "Failed to load patrol sites",
+      detail: "The request could not be completed." });
   }
 });
 
@@ -13042,305 +12753,10 @@ app.get("/patrols/missed-history", requireAuth, async (req, res) => {
 
     const tenantBypass = false;
 
-    const result = await pool.query(
-      `
-      WITH recurring_missed AS (
-  SELECT
-    CONCAT(
-      'recurring-missed-',
-      ps.id,
-      '-',
-      EXTRACT(EPOCH FROM gs.expected_slot)
-    ) AS id,
-
-    ps.site_id,
-    s.name AS site_name,
-    s.location AS site_location,
-
-    ps.patrol_point_id AS point_id,
-    pp.point_name,
-
-    gs.expected_slot AS scheduled_at,
-
-    'recurring' AS schedule_type,
-    'missed' AS status,
-    shift_owner.guard_name,
-    shift_owner.guard_session_id,
-    shift_owner.scheduled_shift_start,
-    shift_owner.scheduled_shift_end,
-    CASE
-      WHEN shift_owner.scheduled_shift_end IS NOT NULL
-        AND shift_owner.scheduled_shift_end
-          < gs.expected_slot + INTERVAL '2 hours'
-        THEN 'shift_end'
-      ELSE NULL::text
-    END AS missed_reason
-
-  FROM patrol_schedules ps
-
-  INNER JOIN patrol_points pp
-    ON pp.id = ps.patrol_point_id
-    AND pp.active = true
-
-  INNER JOIN sites s
-    ON s.id = ps.site_id
-
-  INNER JOIN companies c
-    ON c.id = s.company_id
-
-  CROSS JOIN LATERAL (
-    SELECT
-      (
-        (
-          ps.created_at AT TIME ZONE
-            COALESCE(c.timezone, 'Europe/Athens')
-        )::date
-        + ps.start_time
-      ) AS anchor_time
-  ) anchor
-
-  CROSS JOIN LATERAL generate_series(
-    anchor.anchor_time,
-    NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'),
-    (ps.interval_hours || ' hours')::interval
-  ) AS gs(expected_slot)
-
-  LEFT JOIN LATERAL (
-    SELECT
-      guard_session.id AS guard_session_id,
-      guard_session.scheduled_shift_start,
-      guard_session.scheduled_shift_end,
-      guard.full_name AS guard_name
-    FROM guard_sessions guard_session
-    INNER JOIN guards guard
-      ON guard.id = guard_session.guard_id
-      AND guard.access_mode = 'standard'
-    WHERE guard_session.site_id = ps.site_id
-      AND guard_session.scheduled_shift_start IS NOT NULL
-      AND guard_session.scheduled_shift_end IS NOT NULL
-      AND guard_session.scheduled_shift_end
-        > guard_session.scheduled_shift_start
-      AND gs.expected_slot >= guard_session.scheduled_shift_start
-      AND gs.expected_slot < guard_session.scheduled_shift_end
-    ORDER BY guard_session.login_time DESC, guard_session.id DESC
-    LIMIT 1
-  ) shift_owner ON true
-
-  WHERE ps.schedule_type = 'recurring'
-    AND ps.active = true
-    AND ps.start_time IS NOT NULL
-    AND ps.interval_hours IS NOT NULL
-    AND is_company_operational_at(
-      c.id,
-      gs.expected_slot,
-      COALESCE(c.timezone, 'Europe/Athens')
-    )
-
-    AND CASE
-      WHEN shift_owner.scheduled_shift_end IS NOT NULL
-        THEN LEAST(
-          gs.expected_slot + INTERVAL '2 hours',
-          shift_owner.scheduled_shift_end
-        )
-      ELSE gs.expected_slot + INTERVAL '2 hours'
-    END <= (NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens'))
-
-    AND NOT EXISTS (
-      SELECT 1
-      FROM patrol_logs pl
-      WHERE pl.schedule_id = ps.id
-        AND COALESCE(pl.schedule_type, 'recurring') = 'recurring'
-        AND pl.scheduled_at = gs.expected_slot
-    )
-),
-      manual_missed AS (
-        SELECT
-          CONCAT('manual-missed-', ps.id) AS id,
-          ps.site_id,
-          s.name AS site_name,
-          s.location AS site_location,
-          ps.patrol_point_id AS point_id,
-          pp.point_name,
-          (ps.scheduled_date + ps.scheduled_time) AS scheduled_at,
-          'manual' AS schedule_type,
-          'missed' AS status,
-          shift_owner.guard_name,
-          shift_owner.guard_session_id,
-          shift_owner.scheduled_shift_start,
-          shift_owner.scheduled_shift_end,
-          CASE
-            WHEN shift_owner.scheduled_shift_end IS NOT NULL
-              AND shift_owner.scheduled_shift_end
-                < (ps.scheduled_date + ps.scheduled_time + INTERVAL '2 hours')
-              THEN 'shift_end'
-            ELSE NULL::text
-          END AS missed_reason
-        FROM patrol_schedules ps
-        LEFT JOIN sites s
-          ON s.id = ps.site_id
-
-        LEFT JOIN companies c
-          ON c.id = s.company_id
-        LEFT JOIN patrol_points pp
-          ON pp.id = ps.patrol_point_id
-        LEFT JOIN LATERAL (
-          SELECT
-            guard_session.id AS guard_session_id,
-            guard_session.scheduled_shift_start,
-            guard_session.scheduled_shift_end,
-            guard.full_name AS guard_name
-          FROM guard_sessions guard_session
-          INNER JOIN guards guard
-            ON guard.id = guard_session.guard_id
-            AND guard.access_mode = 'standard'
-          WHERE guard_session.site_id = ps.site_id
-            AND guard_session.scheduled_shift_start IS NOT NULL
-            AND guard_session.scheduled_shift_end IS NOT NULL
-            AND guard_session.scheduled_shift_end
-              > guard_session.scheduled_shift_start
-            AND (ps.scheduled_date + ps.scheduled_time)
-              >= guard_session.scheduled_shift_start
-            AND (ps.scheduled_date + ps.scheduled_time)
-              < guard_session.scheduled_shift_end
-          ORDER BY guard_session.login_time DESC, guard_session.id DESC
-          LIMIT 1
-        ) shift_owner ON true
-        WHERE ps.schedule_type = 'manual'
-          AND is_company_operational_at(
-            c.id,
-            ps.scheduled_date + ps.scheduled_time,
-            COALESCE(c.timezone, 'Europe/Athens')
-          )
-          AND CASE
-            WHEN shift_owner.scheduled_shift_end IS NOT NULL
-              THEN LEAST(
-                ps.scheduled_date + ps.scheduled_time + INTERVAL '2 hours',
-                shift_owner.scheduled_shift_end
-              )
-            ELSE ps.scheduled_date + ps.scheduled_time + INTERVAL '2 hours'
-          END <= (
-            NOW() AT TIME ZONE COALESCE(c.timezone, 'Europe/Athens')
-          )
-          AND NOT EXISTS (
-            SELECT 1
-            FROM patrol_logs pl
-            WHERE pl.schedule_id = ps.id
-              AND COALESCE(pl.schedule_type, 'manual') = 'manual'
-          )
-      ),
-      random_missed AS (
-        SELECT
-          CONCAT('random-missed-', rpo.id) AS id,
-          rpo.site_id,
-          s.name AS site_name,
-          s.location AS site_location,
-          rpo.patrol_point_id AS point_id,
-          pp.point_name,
-          rpo.scheduled_at,
-          'random' AS schedule_type,
-          'missed' AS status,
-          shift_owner.guard_name,
-          shift_owner.guard_session_id,
-          shift_owner.scheduled_shift_start,
-          shift_owner.scheduled_shift_end,
-          CASE
-            WHEN shift_owner.scheduled_shift_end IS NOT NULL
-              AND shift_owner.scheduled_shift_end
-                < rpo.scheduled_at + INTERVAL '2 hours'
-              THEN 'shift_end'
-            ELSE NULL::text
-          END AS missed_reason
-        FROM random_patrol_occurrences rpo
-        INNER JOIN random_patrol_days rpd ON rpd.id = rpo.random_patrol_day_id
-        INNER JOIN sites s ON s.id = rpo.site_id AND s.company_id = rpo.company_id
-        INNER JOIN patrol_points pp ON pp.id = rpo.patrol_point_id
-        LEFT JOIN LATERAL (
-          SELECT
-            guard_session.id AS guard_session_id,
-            guard_session.scheduled_shift_start,
-            guard_session.scheduled_shift_end,
-            guard.full_name AS guard_name
-          FROM guard_sessions guard_session
-          INNER JOIN guards guard
-            ON guard.id = guard_session.guard_id
-            AND guard.access_mode = 'standard'
-          WHERE guard_session.site_id = rpo.site_id
-            AND guard_session.scheduled_shift_start IS NOT NULL
-            AND guard_session.scheduled_shift_end IS NOT NULL
-            AND guard_session.scheduled_shift_end
-              > guard_session.scheduled_shift_start
-            AND rpo.scheduled_at >= guard_session.scheduled_shift_start
-            AND rpo.scheduled_at < guard_session.scheduled_shift_end
-          ORDER BY guard_session.login_time DESC, guard_session.id DESC
-          LIMIT 1
-        ) shift_owner ON true
-        WHERE CASE
-          WHEN shift_owner.scheduled_shift_end IS NOT NULL
-            THEN LEAST(
-              rpo.scheduled_at + INTERVAL '2 hours',
-              shift_owner.scheduled_shift_end
-            )
-          ELSE rpo.scheduled_at + INTERVAL '2 hours'
-        END <= (NOW() AT TIME ZONE rpd.timezone)
-          AND is_company_operational_at(
-            rpo.company_id,
-            rpo.scheduled_at,
-            rpd.timezone
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM patrol_logs pl WHERE pl.random_occurrence_id = rpo.id
-          )
-      ),
-      combined AS (
-        SELECT * FROM recurring_missed
-        UNION ALL
-        SELECT * FROM manual_missed
-        UNION ALL
-        SELECT * FROM random_missed
-      )
-      SELECT
-  combined.*,
-  to_char(
-    combined.scheduled_at,
-    'YYYY-MM-DD"T"HH24:MI:SS.MS'
-  ) AS scheduled_at_display
-FROM combined
-            WHERE ($1::int IS NULL OR site_id = $1::int)
-        AND ($2::int IS NULL OR point_id = $2::int)
-        AND (
-          $6::boolean IS FALSE
-          AND EXISTS (
-            SELECT 1
-            FROM sites tenant_site
-            WHERE tenant_site.id = combined.site_id
-              AND tenant_site.company_id = $7
-          )
-        )
-        AND (
-  $3::date IS NULL
-  OR (scheduled_at AT TIME ZONE 'Europe/Athens')::date >= $3::date
-)
-AND (
-  $4::date IS NULL
-  OR (scheduled_at AT TIME ZONE 'Europe/Athens')::date <= $4::date
-)
-        AND (
-          $5::text = 'all'
-          OR schedule_type = $5::text
-        )
-      ORDER BY combined.scheduled_at DESC
-      LIMIT 300
-      `,
-      [
-  site_id ? Number(site_id) : null,
-  point_id ? Number(point_id) : null,
-  from || null,
-  to || null,
-  type || "all",
-  tenantBypass,
-  req.auth.effective_company_id,
-]
-    );
+    const result = await pool.query(MISSED_PATROLS_SQL, [
+      req.auth.effective_company_id, site_id ? Number(site_id) : null,
+      point_id ? Number(point_id) : null, from || null, to || null, null, type || "all",
+    ]);
 
     const siteIds = [
   ...new Set(result.rows.map((row) => row.site_id).filter(Boolean)),
@@ -13467,6 +12883,7 @@ if (!historyResponse.ok) {
     const manualMissed = history.filter(
       (item) => item.schedule_type === "manual"
     ).length;
+    const randomMissed = history.filter(item => item.schedule_type === "random").length;
 
     const siteName = history[0]?.site_name || "Selected Site";
     const siteLocation = history[0]?.site_location || "-";
@@ -13478,16 +12895,12 @@ if (!historyResponse.ok) {
         (item) => `
           <tr>
             <td>${escapeHtml(
-              formatReportTime(item.scheduled_at_display)
+              formatReportTime(item.scheduled_at_utc || item.scheduled_at_display, item.timezone || companyTimezone)
             )}</td>
             <td>${escapeHtml(item.site_name)}</td>
             <td>${escapeHtml(item.point_name)}</td>
             <td>${escapeHtml(
-              item.schedule_type === "manual"
-                ? "Manual Patrol"
-                : item.schedule_type === "random"
-                ? "Random Patrol"
-                : "Routine Patrol"
+              PATROL_TYPE_LABELS[item.schedule_type] || "-"
             )}</td>
             <td>
   <strong>Guard:</strong> ${escapeHtml(item.guard_name || "-")}<br/>
@@ -13658,11 +13071,7 @@ if (!historyResponse.ok) {
             <div class="summary-item">
               <span class="label">Patrol Type</span>
               <span class="value">${escapeHtml(
-  type === "manual"
-    ? "Manual Patrols"
-    : type === "recurring"
-    ? "Routine Patrols"
-    : "All Patrols"
+  PATROL_TYPE_LABELS[type] || "All Patrols"
 )}</span>
             </div>
 
@@ -13677,8 +13086,12 @@ if (!historyResponse.ok) {
             </div>
 
             <div class="summary-item">
-              <span class="label">Manual Missed</span>
+              <span class="label">Extra Missed</span>
               <span class="value">${escapeHtml(manualMissed)}</span>
+            </div>
+            <div class="summary-item">
+              <span class="label">Random Missed</span>
+              <span class="value">${escapeHtml(randomMissed)}</span>
             </div>
           </div>
 
@@ -14183,89 +13596,10 @@ app.get(
         });
       }
 
-      const result = await pool.query(
-        `
-        SELECT
-          pl.id,
-          pl.site_id,
-          s.name AS site_name,
-          s.location AS site_location,
-
-          pl.point_id,
-          pp.point_name,
-
-          pl.guard_id,
-          g.full_name AS guard_name,
-
-          pl.patrol_time,
-          pl.scheduled_at,
-          pl.delay_minutes,
-          pl.completion_status,
-          pl.was_missed,
-          COALESCE(pl.schedule_type, 'recurring') AS schedule_type,
-
-          pl.latitude,
-          pl.longitude,
-          pl.accuracy
-
-        FROM patrol_logs pl
-
-        INNER JOIN sites s
-          ON s.id = pl.site_id
-
-        INNER JOIN companies c
-          ON c.id = s.company_id
-
-        LEFT JOIN patrol_points pp
-          ON pp.id = pl.point_id
-          AND pp.site_id = pl.site_id
-
-        LEFT JOIN guards g
-          ON g.id = pl.guard_id
-          AND g.site_id = pl.site_id
-
-        WHERE (
-          $1::boolean IS FALSE
-          AND s.company_id = $2
-        )
-
-          AND is_company_operational_at(
-            s.company_id,
-            pl.scheduled_at,
-            COALESCE(c.timezone, 'Europe/Athens')
-          )
-
-          AND ($3::int IS NULL OR pl.site_id = $3::int)
-          AND ($4::int IS NULL OR pl.point_id = $4::int)
-
-          AND (
-            $5::date IS NULL
-            OR (pl.patrol_time AT TIME ZONE 'Europe/Athens')::date >= $5::date
-          )
-
-          AND (
-            $6::date IS NULL
-            OR (pl.patrol_time AT TIME ZONE 'Europe/Athens')::date <= $6::date
-          )
-
-          AND (
-            $7::text = 'all'
-            OR COALESCE(pl.schedule_type, 'recurring') = $7::text
-          )
-
-        ORDER BY pl.patrol_time DESC
-        LIMIT 300
-        `,
-        [
-          tenantBypass,
-          req.auth.effective_company_id,
-          parsedSiteId,
-          parsedPointId,
-          from || null,
-          to || null,
-          type || "all",
-        ]
-      );
+      const result = await pool.query(COMPLETED_PATROLS_SQL, [
+        req.auth.effective_company_id, parsedSiteId, parsedPointId, from || null, to || null,
+        null, type || "all", status || "all",
+      ]);
 
       const siteIds = [
         ...new Set(
@@ -14308,47 +13642,17 @@ app.get(
         pool,
         result.rows,
         (row) => `patrol-log-${row.id}`,
-        (row) =>
-          row.completion_status === "completed_late" ||
-          Number(row.delay_minutes || 0) > 0
-            ? "COMPLETED_LATE"
-            : "COMPLETED"
+        row => row.display_status.toUpperCase()
       );
 
-      const historyWithShift = historyWithCorrections.map((row) => {
-        const site = sitesById[row.site_id];
-
-        let displayStatus = "completed";
-
-        if (
-          row.completion_status === "completed_late" ||
-          Number(row.delay_minutes || 0) > 0
-        ) {
-          displayStatus = "completed_late";
-        }
-
-        return {
-          ...row,
-          display_status: displayStatus,
-          shift_label: resolveShiftLabel(
-            site,
-            row.patrol_time
-          ),
-        };
-      });
-
-      let filteredHistory = historyWithShift;
-
-      if (status && status !== "all") {
-        filteredHistory = historyWithShift.filter(
-          (row) => row.display_status === status
-        );
-      }
-
-      return res.json({
-        status: "ok",
-        history: filteredHistory,
-      });
+      const history = historyWithCorrections.map(row => ({
+        ...row,
+        shift_label: resolveShiftLabel(
+          sitesById[row.site_id],
+          row.scheduled_at_display || row.completed_at_display
+        ),
+      }));
+      return res.json({ status: "ok", history });
     } catch (err) {
       console.error("Completed patrol history load error:", {code: /^[0-9A-Z]{5}$/.test(err?.code || '') || ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND'].includes(err?.code) ? err.code : 'INTERNAL'});
 
@@ -14444,18 +13748,14 @@ if (!historyResponse.ok) {
         (item) => `
           <tr>
             <td>${escapeHtml(
-              formatReportTime(
-  item.patrol_time,
-  companyTimezone
-)
+              formatReportTime(item.completed_at_utc || item.patrol_time, item.timezone || companyTimezone)
             )}</td>
+            <td>${escapeHtml(formatReportTime(item.scheduled_at_utc, item.timezone || companyTimezone) || "-")}</td>
             <td>${escapeHtml(item.site_name)}</td>
             <td>${escapeHtml(item.point_name)}</td>
             <td>${escapeHtml(item.guard_name || "-")}</td>
             <td>${escapeHtml(
-              item.schedule_type === "manual"
-                ? "Manual Patrol"
-                : "Routine Patrol"
+              PATROL_TYPE_LABELS[item.schedule_type] || "-"
             )}</td>
             <td>${escapeHtml(formatStatus(item.display_status))}</td>
             <td>${escapeHtml(
@@ -14629,11 +13929,7 @@ if (!historyResponse.ok) {
             <div class="summary-item">
               <span class="label">Patrol Type</span>
               <span class="value">${escapeHtml(
-                type === "manual"
-                  ? "Manual Patrols"
-                  : type === "recurring"
-                  ? "Routine Patrols"
-                  : "All Patrols"
+                PATROL_TYPE_LABELS[type] || "All Patrols"
               )}</span>
             </div>
 
@@ -14670,7 +13966,8 @@ if (!historyResponse.ok) {
           <table>
             <thead>
               <tr>
-                <th>Date / Time</th>
+                <th>Completed</th>
+                <th>Scheduled</th>
                 <th>Site</th>
                 <th>Patrol Point</th>
                 <th>Guard</th>

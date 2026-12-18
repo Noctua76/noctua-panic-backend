@@ -1,12 +1,14 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const {Pool}=require('pg');
 const {readOpenIncidentCounts}=require('../incident-attention-counts');
+const {PATROL_SITES_SQL}=require('../patrol/dashboard-occurrences');
+const {attachCorrectionsToRows}=require('../patrol/corrections');
 const {createGuardOperationalService}=require('../operations/guard-operational');
 const {enforceOperationalSiteAccess,operationalExclusions}=require('../operations/site-lifecycle-policy');
 const root=path.join(__dirname,'..'),url=process.env.TEST_DATABASE_URL;
 const source=fs.readFileSync(path.join(root,'server.js'),'utf8').replace(/\r\n/g,'\n');
 function route(pathname){const starts=[...source.matchAll(/\napp\.(get|post|put|delete)\(/g)];const m=starts.find(m=>new RegExp('^\\napp\\.\\w+\\(\\s*["\']'+pathname.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'["\']').test(source.slice(m.index)));assert.ok(m,pathname);const next=starts.find(n=>n.index>m.index);return source.slice(m.index,next?.index||source.length);}
-function handler(pathname,pool,extra={}){let fn;vm.runInNewContext(route(pathname),{app:{get:(_p,...f)=>fn=f.at(-1),post:(_p,...f)=>fn=f.at(-1)},requireAuth:()=>{},pool,console,process:{env:{}},getCompanyTimezone:async()=>'Europe/Athens',formatReportTime:value=>value,readOpenIncidentCounts,operationalExclusions,guardOperationalService:{current:async()=>({status:'ready',guards:[]})},ensureAlertEventsTable:async()=>{},INCIDENT_RESOLVED_RECENT_HOURS:2,patrolScanLocation:{enabled:false},...extra});return fn;}
+function handler(pathname,pool,extra={}){let fn;vm.runInNewContext(route(pathname),{app:{get:(_p,...f)=>fn=f.at(-1),post:(_p,...f)=>fn=f.at(-1)},requireAuth:()=>{},pool,console,process:{env:{}},getCompanyTimezone:async()=>'Europe/Athens',formatReportTime:value=>value,readOpenIncidentCounts,operationalExclusions,guardOperationalService:{current:async()=>({status:'ready',guards:[]})},ensureAlertEventsTable:async()=>{},INCIDENT_RESOLVED_RECENT_HOURS:2,patrolScanLocation:{enabled:false},PATROL_SITES_SQL,attachCorrectionsToRows,...extra});return fn;}
 const response=()=>({statusCode:200,status(n){this.statusCode=n;return this;},json(body){this.body=body;return this;}});
 test('archived sites: production-schema lifecycle, live readers, write races and immutable history',{skip:!url,timeout:120000},async t=>{
  assert.ok(['127.0.0.1','localhost'].includes(new URL(url).hostname));const admin=new Pool({connectionString:url}),name='archive_'+process.pid+'_'+Date.now();await admin.query('CREATE DATABASE '+name+' TEMPLATE template0');const u=new URL(url);u.pathname='/'+name;const pool=new Pool({connectionString:u.toString(),max:8}),q=async(s,a=[])=>(await pool.query(s,a)).rows;
