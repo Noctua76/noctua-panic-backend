@@ -24,7 +24,7 @@ test('source semantic revision changes are distinct; unknown actor is never inve
 test('catalog validates actual runtime timings and implementation; existing incidents and AI untouched', () => {
   const c=operationalConfig(7,{}),current=currentNotificationValues(c);
   for(const [key,p]of Object.entries(require('../settings/notification-parameters.json').parameters)) assert.equal(p.value,current[key]);
-  assert.deepEqual(c.incident_rules,{activeToInProgressMinutes:2,resolvedTimelineVisibilityHours:2,defaultPanicPriority:'High',management:'protected_read_only',transitionMechanism:'site_monitoring'});
+  assert.deepEqual(c.incident_rules,{activeToInProgressMinutes:2,resolvedTimelineVisibilityHours:2,defaultPanicPriority:'High',management:'protected_read_only',transitionMechanism:'guard_operational_monitor'});
   assert.equal(c.ai.model,'gpt-4.1-mini');
 });
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');

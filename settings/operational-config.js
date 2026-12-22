@@ -10,7 +10,7 @@ const SETTINGS_READ_PERMISSIONS = Object.freeze([
 function operationalConfig(companyId, env = {}) {
   return {
     status: 'ok', contract_version: 1, scope: 'tenant', company_id: Number(companyId),
-    incident_rules: { ...INCIDENT_RULES, management: 'protected_read_only', transitionMechanism: 'site_monitoring' },
+    incident_rules: { ...INCIDENT_RULES, management: 'protected_read_only', transitionMechanism: 'guard_operational_monitor' },
     notifications: {
       dashboard: { in_app: { implemented: true, enabled: null, operational_status: 'unknown', mechanism: 'authenticated_polling' },
         desktop: { implemented: false, enabled: null }, sound: { implemented: false, enabled: null } },

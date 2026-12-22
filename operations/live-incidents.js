@@ -1,3 +1,5 @@
+const {readOnly} = require('./guard-operational');
+
 const PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 50;
 const OPEN_STATUSES = ['active', 'in_progress'];
@@ -211,4 +213,14 @@ async function readIncidentDetail(pool, companyId, id) {
   return incident ?? null;
 }
 
-module.exports = { effectiveCompany, parseIncidentPage, readOpenWorkspace, readIncidentHistory, readIncidentDetail };
+function readIncidentSnapshot(pool, companyId, options) {
+  const company = effectiveCompany(companyId);
+  return readOnly(pool, async client => {
+    const history = options.view === 'resolved';
+    const page = await (history ? readIncidentHistory : readOpenWorkspace)(client, company, options);
+    const focus = options.focus ? await readIncidentDetail(client, company, options.focus) : null;
+    return {...page, focus: history && focus?.status !== 'resolved' ? null : focus};
+  }, true);
+}
+
+module.exports = { effectiveCompany, parseIncidentPage, readOpenWorkspace, readIncidentHistory, readIncidentDetail, readIncidentSnapshot };

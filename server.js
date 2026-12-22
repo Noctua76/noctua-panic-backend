@@ -11,7 +11,7 @@ const { readOpenIncidentCounts } = require("./incident-attention-counts");
 const { createGuardOperationalService } = require("./operations/guard-operational");
 const { registerGuardOperationalRoutes } = require("./operations/guard-operational-routes");
 const { readWorkspaceIncident, PAGE_SIZE: guardReviewPageSize } = require("./operations/guard-workspace");
-const { effectiveCompany, parseIncidentPage, readOpenWorkspace, readIncidentHistory, readIncidentDetail } = require("./operations/live-incidents");
+const { parseIncidentPage, readIncidentSnapshot } = require("./operations/live-incidents");
 const guardOperationalService = createGuardOperationalService({pool});
 const { createQuestionnaireRuntime } = require("./questionnaire/runtime");
 const { registerQuestionnaireRoutes } = require("./questionnaire/routes");
@@ -8107,43 +8107,28 @@ app.get("/incidents/live", requireAuth, async (req, res) => {
 
 });
 
-app.get("/incidents/site-monitoring", requireAuth, async (req, res) => {
+async function sendIncidentWorkspace(req, res) {
   try {
-    const workspaceQuery = req.query.workspace === undefined ? null : parseIncidentPage(req.query);
-    if (workspaceQuery) effectiveCompany(req.auth.effective_company_id);
-    const tenantBypass = false;
-    await pool.query(
-  `
-  UPDATE incidents i
-  SET
-    status = 'in_progress'
-  FROM sites s
-  WHERE s.id = i.site_id
-    AND i.status = 'active'
-    AND (i.company_id = s.company_id OR i.company_id IS NULL)
-    AND i.auto_reset_time IS NOT NULL
-    AND i.auto_reset_time <= NOW()
-    AND (
-      $1::boolean IS FALSE
-      AND s.company_id = $2
-    AND s.status <> 'archived'
-    )
-  `,
-  [
-    tenantBypass,
-    req.auth.effective_company_id,
-  ]
-);
-
-    if (workspaceQuery) {
-      const companyId = req.auth.effective_company_id;
-      const workspace = await readOpenWorkspace(pool, companyId, workspaceQuery);
-      const focus = workspaceQuery.focus ? await readIncidentDetail(pool, companyId, workspaceQuery.focus) : null;
-      res.set("Cache-Control", "private, no-store, max-age=0");
-      return res.json({ status: "ok", open_incident_counts: workspace.counts,
-        workspace: { ...workspace, focus } });
+    const query = parseIncidentPage(req.query);
+    const workspace = await readIncidentSnapshot(pool, req.auth.effective_company_id, query);
+    res.set("Cache-Control", "private, no-store, max-age=0");
+    return res.json({ status: "ok", open_incident_counts: workspace.counts, workspace });
+  } catch (error) {
+    if (error?.status === 400 || error?.status === 403) {
+      return res.status(error.status).json({status: "error", code: error.code});
     }
+    console.error("INCIDENT_WORKSPACE_READ_FAILED");
+    return res.status(500).json({status: "error", code: "INCIDENT_WORKSPACE_UNAVAILABLE"});
+  }
+}
 
+// The dedicated read endpoint is absent on older backends. Supervisor can
+// depend on this contract without calling a legacy route that used to write.
+app.get("/incidents/workspace", requireAuth, sendIncidentWorkspace);
+app.get("/incidents/site-monitoring", requireAuth, async (req, res) => {
+  if (req.query.workspace !== undefined) return sendIncidentWorkspace(req, res);
+  try {
+    const tenantBypass = false;
     const result = await pool.query(
   `
       SELECT
@@ -8208,16 +8193,7 @@ END AS display_status
   FROM incidents i
   WHERE i.site_id = s.id
     AND (i.company_id = s.company_id OR i.company_id IS NULL)
-    AND (
-      (
-        i.status = 'active'
-        AND (
-          i.auto_reset_time IS NULL
-          OR i.auto_reset_time > NOW()
-        )
-      )
-      OR i.status = 'in_progress'
-    )
+    AND i.status IN ('active', 'in_progress')
   ORDER BY i.trigger_time DESC
   LIMIT 1
 ) i ON true
@@ -8577,11 +8553,9 @@ app.post(
 app.get("/incidents/history", requireAuth, async (req, res) => {
   try {
     const query = parseIncidentPage(req.query, true);
-    const companyId = effectiveCompany(req.auth.effective_company_id);
-    const history = await readIncidentHistory(pool, companyId, query);
-    const focus = query.focus ? await readIncidentDetail(pool, companyId, query.focus) : null;
+    const history = await readIncidentSnapshot(pool, req.auth.effective_company_id, query);
     res.set("Cache-Control", "private, no-store, max-age=0");
-    return res.json({ status: "ok", history: { ...history, focus: focus?.status === "resolved" ? focus : null } });
+    return res.json({ status: "ok", history });
   } catch (error) {
     if (error?.status === 400 || error?.status === 403) {
       return res.status(error.status).json({status: "error", code: error.code});

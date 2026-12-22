@@ -1,6 +1,7 @@
 const { shiftAccessOpen, shiftAccessExpiry } = require("./guard-shift-clock");
 const {SESSION_SNAPSHOT_JOIN,SESSION_SNAPSHOT_FIELDS,shiftPunctuality}=require('./guard-shift-punctuality');
 const { PATROL_TIMING } = require('../patrol/lifecycle');
+const {advanceDueIncidents, INCIDENT_TRANSITION_BATCH_SIZE} = require('./incident-transitions');
 
 const MONITOR_MS = 60_000;
 const STALE_MS = 2 * MONITOR_MS + 5_000;
@@ -39,8 +40,17 @@ function createGuardOperationalService({pool,logger=console}) {
   const deadline=Date.now()+50000,work={critical:0,receipts:0,discovered:0,observations:0};
   const budget=()=>{if(Date.now()>deadline)throw new Error('OPS_MONITOR_DEADLINE');};
   try{
-   c=await connectBounded(pool);await c.query("SET statement_timeout='5s';SET timezone='UTC'");
+   c=await connectBounded(pool);await c.query("SET statement_timeout='5s'");
    locked=(await c.query("SELECT pg_try_advisory_lock(hashtext('aegis:guard-operational-monitor')) AS ok")).rows[0].ok;if(!locked)return;
+   // This write owns a short autocommit transaction under the existing leader lock.
+   try {
+    work.incidentsAdvanced=await advanceDueIncidents(c);
+    work.incidentTransitionBatchFull=work.incidentsAdvanced===INCIDENT_TRANSITION_BATCH_SIZE;
+   }catch(error){
+    work.incidentTransitionFailed=true;
+    logger.error('INCIDENT_MONITOR_TRANSITION_FAILED',{code:/^[0-9A-Z]{5}$/.test(error.code||'')?error.code:'INTERNAL'});
+   }
+   await c.query("SET timezone='UTC'");
    // Current, explicitly linked Panic sources go first, even with a large older
    // outbox/patrol backlog. The anti-join makes successive bounded batches progress.
    const incidents=await c.query(`SELECT i.*,guard_ops_source_time('incident','trigger_time',to_jsonb(i)->>'trigger_time',i.id::text)::text AS trigger_time,i.guard_ref AS guard_id,i.guard_session_id AS session_id,

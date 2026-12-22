@@ -163,8 +163,9 @@ test('actual opt-in route uses the verified tenant and preserves the legacy resp
   const vm = require('node:vm');
   const source = fs.readFileSync(require.resolve('../server.js'), 'utf8');
   const routes = new Map(), calls = [];
-  const first = source.indexOf('app.get("/incidents/site-monitoring"');
-  const last = source.indexOf('app.get(', first + 8);
+  const first = source.indexOf('async function sendIncidentWorkspace');
+  const monitoring = source.indexOf('app.get("/incidents/site-monitoring"');
+  const last = source.indexOf('app.get(', monitoring + 8);
   const historyStart = source.indexOf('app.get("/incidents/history"');
   const historyEnd = source.indexOf('app.get(', historyStart + 8);
   const app = {get:(route, auth, handler) => routes.set(route, handler)};
@@ -172,9 +173,11 @@ test('actual opt-in route uses the verified tenant and preserves the legacy resp
   const row = {items:[],total:0,counts:{active:0,in_progress:0},timezone:'Europe/Athens'};
   const context = {app, requireAuth() {}, pool, effectiveCompany, parseIncidentPage,
     readOpenIncidentCounts:async() => row.counts,
-    readOpenWorkspace:async(_pool, company, options) => {calls.push({company,options});return row;},
-    readIncidentHistory:async(_pool, company, options) => {calls.push({company,options});return row;},
-    readIncidentDetail:async(_pool, company, id) => {calls.push({company,id});return null;},
+    readIncidentSnapshot:async(_pool, raw, options) => {
+      const company = effectiveCompany(raw);
+      calls.push({company,options});
+      return {...row,focus:null};
+    },
     console};
   vm.runInNewContext(source.slice(first,last) + source.slice(historyStart,historyEnd), context);
   async function get(path, query, company = 2) {
@@ -197,8 +200,12 @@ test('actual opt-in route uses the verified tenant and preserves the legacy resp
   assert.equal(modern.statusCode,200);
   assert.match(modern.headers['Cache-Control'],/private, no-store/);
   assert.equal(modern.body.workspace.focus,null);
-  assert.deepEqual(calls.map(call=>call.company ?? call.params[1]),[2,2,2]);
-  assert.match(calls[0].sql,/SET\s+status = 'in_progress'/);
+  assert.deepEqual(calls.map(call=>call.company),[2]);
+  assert.equal(calls[0].options.focus,'44');
+  const dedicated=await get('/incidents/workspace',{workspace:'active',company_id:'1',focused_incident_id:'44'});
+  assert.deepEqual(dedicated.body,modern.body);
+  assert.equal(calls.at(-1).company,2);
+  assert.equal(routePermission('GET','/incidents/workspace'),'incidents.view');
   assert.equal((await get(route,{workspace:'invalid'})).statusCode,400);
   assert.equal((await get(route,{workspace:'open'},null)).statusCode,403);
   const historical=await get('/incidents/history',{company_id:'1',date:'2026-03-08',site_id:'301'});
