@@ -38,7 +38,14 @@ END`;
 // Each read uses the same as-of instant and effective tenant. The generated
 // Random wall time keeps its original generation zone even if the tenant's
 // display zone is changed later.
-function dashboardScope({ today = false, live = false } = {}) {
+function dashboardScope({ today = false, live = false, supervisor = false } = {}) {
+  const dateAtOffset = minutes => `((as_of + INTERVAL '${minutes} minutes') AT TIME ZONE timezone)::date`;
+  const fromDate = supervisor
+    ? `COALESCE($4::date, ${dateAtOffset(-PATROL_TIMING.missedAfterMinutes)})`
+    : today ? "COALESCE((as_of AT TIME ZONE timezone)::date, $4::date)" : "$4::date";
+  const toDate = supervisor
+    ? `COALESCE($5::date, ${dateAtOffset(PATROL_TIMING.scanOpenMinutesBefore)})`
+    : today ? "COALESCE((as_of AT TIME ZONE timezone)::date, $5::date)" : "$5::date";
   return `
     patrol_scope AS (
       SELECT s.id AS site_id, s.company_id, s.name AS site_name, s.location AS site_location,
@@ -47,18 +54,18 @@ function dashboardScope({ today = false, live = false } = {}) {
         COALESCE($6::timestamptz, NOW()) AS as_of
       FROM sites s JOIN companies c ON c.id = s.company_id
       WHERE s.company_id = $1 AND ($2::int IS NULL OR s.id = $2)
-        ${live ? "AND s.status <> 'archived'" : ""}
+        ${supervisor ? "AND s.status = 'active'" : live ? "AND s.status <> 'archived'" : ""}
     ),
     patrol_bounds AS (
       SELECT scope.*,
-        ${today ? "COALESCE((as_of AT TIME ZONE timezone)::date, $4::date)" : "$4::date"} AS from_date,
-        ${today ? "COALESCE((as_of AT TIME ZONE timezone)::date, $5::date)" : "$5::date"} AS to_date
+        ${fromDate} AS from_date,
+        ${toDate} AS to_date
       FROM patrol_scope scope
     )
   `;
 }
 
-function dashboardOccurrenceCtes({ today = false, live = false, onlyRandom = false } = {}) {
+function dashboardOccurrenceCtes({ today = false, live = false, onlyRandom = false, supervisor = false } = {}) {
   const scheduledOccurrences = `
     SELECT b.site_id, ps.patrol_point_id AS point_id, pp.point_name, ps.id::bigint AS schedule_id,
       NULL::bigint AS random_occurrence_id, NULL::bigint AS day_id, NULL::int AS sequence_number,
@@ -89,7 +96,7 @@ function dashboardOccurrenceCtes({ today = false, live = false, onlyRandom = fal
       ${live ? "AND ps.active" : ""}
       AND ($3::int IS NULL OR ps.patrol_point_id = $3)
   `;
-  return `${dashboardScope({ today, live })},
+  return `${dashboardScope({ today, live, supervisor })},
     patrol_candidates AS (
       ${onlyRandom ? "" : `${scheduledOccurrences} UNION ALL`}
       SELECT b.site_id, rpo.patrol_point_id AS point_id, pp.point_name, NULL::bigint AS schedule_id,
@@ -198,6 +205,17 @@ const completedPatrolCte = `
   )
 `;
 
+const SUPERVISOR_PENDING_PATROLS_SQL = `
+  WITH ${dashboardOccurrenceCtes({ live: true, supervisor: true })}
+  SELECT site_id, json_agg(json_build_object(
+    'occurrence_key', occurrence_key, 'point_name', point_name,
+    'scheduled_at', scheduled_at_utc, 'timezone', timezone, 'status', status
+  ) ORDER BY scheduled_instant, occurrence_key) AS upcoming_patrols
+  FROM patrol_occurrences
+  WHERE status IN ('due_soon', 'overdue')
+  GROUP BY site_id
+`;
+
 const PATROL_SITES_SQL = `
   WITH ${dashboardOccurrenceCtes({ today: true, live: true })},
   ${completedPatrolCte},
@@ -304,6 +322,6 @@ const RANDOM_PATROLS_SQL = `
 `;
 
 module.exports = {
-  PATROL_TYPE_LABELS, PATROL_STATUS_LABELS, PATROL_SITES_SQL, MISSED_PATROLS_SQL,
+  PATROL_TYPE_LABELS, PATROL_STATUS_LABELS, PATROL_SITES_SQL, SUPERVISOR_PENDING_PATROLS_SQL, MISSED_PATROLS_SQL,
   COMPLETED_PATROLS_SQL, RANDOM_PATROLS_SQL,
 };

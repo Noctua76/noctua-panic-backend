@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { Pool } = require("pg");
 const {
-  PATROL_SITES_SQL, MISSED_PATROLS_SQL, COMPLETED_PATROLS_SQL, RANDOM_PATROLS_SQL,
+  PATROL_SITES_SQL, SUPERVISOR_PENDING_PATROLS_SQL, MISSED_PATROLS_SQL, COMPLETED_PATROLS_SQL, RANDOM_PATROLS_SQL,
 } = require("../patrol/dashboard-occurrences");
 
 const connectionString = process.env.TEST_DATABASE_URL;
@@ -139,6 +139,23 @@ test("Patrols projections agree on occurrence identity, lifecycle and the site's
     assert.equal((await random(range("2026-03-29T00:55:00Z", 1, 2, "2026-03-29"))).length, 0);
     assert.equal((await missed(range("2026-09-16T12:06:00Z", 2))).length, 0);
     assert.equal((await completed(range("2026-09-16T12:06:00Z", 2))).length, 0);
+  });
+
+  await t.test("Supervisor keeps pending patrols across Athens midnight without widening tenant scope", async () => {
+    await pool.query(`
+      INSERT INTO patrol_schedules(id,site_id,patrol_point_id,schedule_type,active,scheduled_date,scheduled_time) VALUES
+        (14,1,1,'manual',true,'2026-09-16','23:55'),
+        (15,1,1,'manual',true,'2026-09-17','00:01');
+    `);
+    const pending = async (now, company = 1) =>
+      (await pool.query(SUPERVISOR_PENDING_PATROLS_SQL, [company, null, null, null, null, now])).rows;
+    const [before] = await pending("2026-09-16T20:58:00Z");
+    const [after] = await pending("2026-09-16T21:02:00Z");
+    const slot = rows => rows.upcoming_patrols.filter(row => ["manual-missed-14", "manual-missed-15"].includes(row.occurrence_key));
+    assert.deepEqual(slot(before).map(row => row.status), ["overdue", "due_soon"]);
+    assert.deepEqual(slot(after).map(row => row.status), ["overdue", "overdue"]);
+    assert.ok(!(await sites("2026-09-16T21:02:00Z"))[0].upcoming_patrols.some(row => row.occurrence_key === "manual-missed-14"));
+    assert.deepEqual(await pending("2026-09-16T21:02:00Z", 2), []);
   });
 
   await t.test("a company inactive interval suppresses all three occurrence types consistently", async () => {
