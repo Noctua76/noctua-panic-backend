@@ -493,8 +493,13 @@ test("actual check-in, guard access, coverage, QR, dashboard and reminder SQL ag
           if (!row?.querySelector("button")) throw new Error("Requested occurrence is missing from the Guard Board");
           row.querySelector("button").click();
         }, hour);
+        const scannerButton = "#startScanBtn:not([disabled])";
+        await page.waitForSelector(scannerButton, { visible:true });
+        // Selecting a patrol starts smooth scrolling. Activate the focused
+        // button through the keyboard so a moving click target cannot miss it.
+        await page.focus(scannerButton);
         const recordedResponse = page.waitForResponse(r => r.url() === origin + "/api/patrol/scan");
-        await page.click("#startScanBtn");
+        await page.keyboard.press("Enter");
         const response = await recordedResponse;
         const body = await response.json();
         await page.waitForFunction(() => document.querySelector("#resultBox")?.textContent.includes("Patrol Completed Successfully"));
@@ -530,6 +535,8 @@ test("actual check-in, guard access, coverage, QR, dashboard and reminder SQL ag
       assert.equal(result.body.occurrence_id, keyAt(date,time));
       assert.equal(result.body.scan_window.scheduled_at, date + "T" + time + ":00.000");
       assert.deepEqual(await saved(date), [time]);
+      if (root) t.diagnostic("Guard Board selection " + result.body.occurrence_id +
+        " → POST /api/patrol/scan 200 → PostgreSQL " + time + " → Patrol Completed Successfully");
       const duplicate = await requestScan(date, { occurrence_id:keyAt(date,time) });
       assert.equal(duplicate.body.code, "PATROL_ALREADY_COMPLETED");
       assert.deepEqual(await saved(date), [time]);
