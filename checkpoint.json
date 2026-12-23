@@ -704,11 +704,37 @@
           }
         }
       }
+    },
+    {
+      "id": 25645370257,
+      "deployment_id": 8794519294,
+      "sha": "4527d6531380626f174ca4068605903f0eab19b5",
+      "at": "2026-12-23T14:59:28Z",
+      "environment": "surprising-possibility / production",
+      "status_actor_id": 68434857,
+      "status_actor_login": "railway-app[bot]",
+      "snapshot": {
+        "version": 1,
+        "parameters": {
+          "guard.patrol_reminders": {
+            "value": true,
+            "behavior_revision": "backend-patrol-push-v1"
+          },
+          "guard.patrol_reminder_minutes": {
+            "value": 15,
+            "behavior_revision": "minutes-before-schedule"
+          },
+          "guard.patrol_scan_open_minutes": {
+            "value": 5,
+            "behavior_revision": "minutes-before-schedule"
+          }
+        }
+      }
     }
   ],
   "reconciliation": {
     "completed_at": "2026-12-23T13:44:15.325Z",
     "deployment_count": 499
   },
-  "digest": "1743675f8f063e2525617c737e89220c1cccb5d477961a6c8bea1745658fc293"
+  "digest": "f6a7cd57345a061c20ceb0312165d7a5e3636ef8e98cd44fc3a48357563b86d9"
 }
