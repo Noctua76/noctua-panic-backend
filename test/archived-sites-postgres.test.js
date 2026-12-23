@@ -56,6 +56,40 @@ test('archived sites: production-schema lifecycle, live readers, write races and
   assert.deepEqual(await readOpenIncidentCounts(pool,1),{active:2,in_progress:1});
   assert.deepEqual(await readOpenIncidentCounts(pool,2),{active:1,in_progress:0});
  });
+ await t.test('Sites Overview reads saved schedule state independently of required shifts and duty counts',async()=>{
+  const client=await pool.connect();
+  try{
+   await client.query('BEGIN');
+   await client.query(`
+     INSERT INTO sites(id,company_id,name,location,status,site_number,site_code,required_shifts,shift_rules) VALUES
+       (5,1,'Asteras','Synthetic','active',5,'AAA-005',5,'{"shifts":[{"start":"","end":""}]}'),
+       (6,1,'Maritime','Synthetic','active',6,'AAA-006',2,NULL),
+       (7,1,'Later Shift','Synthetic','active',7,'AAA-007',1,'{"shifts":[{"start":"16:00","end":"18:00"}]}'),
+       (8,1,'Current Shift','Synthetic','active',8,'AAA-008',1,'{"shifts":[{"start":"22:00","end":"06:00"}]}');
+     INSERT INTO guards(id,full_name,username,site_id,password_hash,active)
+       VALUES(5,'Synthetic assigned guard','synthetic.asteras',5,'SYNTHETIC',true);
+     INSERT INTO scheduled_shifts(site_id,scheduled_start,scheduled_end,shift_label)
+       SELECT site_id,(NOW() AT TIME ZONE 'Europe/Athens') + minutes * INTERVAL '1 minute',
+         (NOW() AT TIME ZONE 'Europe/Athens') + (minutes + 120) * INTERVAL '1 minute','Synthetic'
+       FROM (VALUES (7,60),(8,-60)) AS planned(site_id,minutes);
+   `);
+   const request={auth:{effective_company_id:1},query:{include_shift_schedule:'overview'}};
+   const overview=response();
+   await handler('/sites',client)(request,overview);
+   assert.equal(overview.statusCode,200,JSON.stringify(overview.body));
+   const states=overview.body.sites.slice(2).map(row=>[row.id,row.shift_schedule_status,row.on_duty,row.guards_assigned]);
+   assert.deepEqual(states,[[5,'unconfigured',0,1],[6,'unconfigured',0,0],[7,'outside',0,0],[8,'current',0,0]]);
+   const failed=response(), ordinary=response();
+   const scheduleFailure={query:(sql,args)=>sql.includes('AS shift_schedule_status')
+    ? Promise.reject(new Error('Synthetic schedule read failure')) : client.query(sql,args)};
+   await handler('/sites',scheduleFailure,{console:{error(){}}})(request,failed);
+   await handler('/sites',client)({auth:request.auth},ordinary);
+   assert.equal(failed.statusCode,200);
+   assert.deepEqual(failed.body.sites,ordinary.body.sites);
+   assert.equal(failed.body.sites.find(row=>row.id===5).guards_assigned,1);
+   assert.ok(failed.body.sites.every(row=>!Object.hasOwn(row,'shift_schedule_status')));
+  }finally{await client.query('ROLLBACK');client.release();}
+ });
  await t.test('dashboard metrics keep the existing date, status, tenant and latest-resolution rules',async()=>{
   const client=await pool.connect();
   try{

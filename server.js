@@ -5767,6 +5767,44 @@ ORDER BY s.id ASC
   ]
 );
 
+    if (req.query?.include_shift_schedule === "overview") {
+      try {
+        const { rows } = await pool.query(`
+          WITH site_scope AS MATERIALIZED (
+            SELECT s.id, s.shift_rules, COALESCE(NULLIF(c.timezone, ''), 'Europe/Athens') AS timezone
+            FROM sites s JOIN companies c ON c.id = s.company_id
+            WHERE s.company_id = $1 AND s.status = 'active'
+          ),
+          current_shift_sites AS (
+            SELECT DISTINCT shift.site_id
+            FROM scheduled_shifts shift JOIN site_scope s ON s.id = shift.site_id
+            WHERE (shift.scheduled_start AT TIME ZONE s.timezone) <= NOW()
+              AND (shift.scheduled_end AT TIME ZONE s.timezone) > NOW()
+          )
+          SELECT s.id, CASE
+            WHEN NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements(
+                CASE WHEN jsonb_typeof(s.shift_rules->'shifts') = 'array'
+                  THEN s.shift_rules->'shifts' ELSE '[]'::jsonb END
+              ) AS rule
+              WHERE rule->>'start' ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+                AND rule->>'end' ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+                AND rule->>'start' <> rule->>'end'
+            ) THEN 'unconfigured'
+            WHEN current_shift_sites.site_id IS NOT NULL THEN 'current'
+            ELSE 'outside'
+          END AS shift_schedule_status
+          FROM site_scope s LEFT JOIN current_shift_sites ON current_shift_sites.site_id = s.id
+        `, [req.auth.effective_company_id]);
+        const states = new Map(rows.map(row => [row.id, row.shift_schedule_status]));
+        for (const site of result.rows) site.shift_schedule_status = states.get(site.id) ?? null;
+      } catch (error) {
+        console.error("Sites Overview shift schedule read failed:", {
+          code: /^[0-9A-Z]{5}$/.test(error?.code || "") ? error.code : "INTERNAL",
+        });
+      }
+    }
+
     res.json({
       status: "ok",
       sites: result.rows
