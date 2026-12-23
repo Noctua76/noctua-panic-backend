@@ -11639,7 +11639,7 @@ app.get(
 app.get("/patrols/sites", requireAuth, async (req, res) => {
   try {
     const companyId = req.auth.effective_company_id;
-    if (req.query.scope === 'supervisor') {
+    if (req.query?.scope === 'supervisor') {
       const { rows } = await pool.query(SUPERVISOR_PENDING_PATROLS_SQL, [companyId, null, null, null, null, null]);
       return res.json({ status: "ok", scope: "supervisor", sites: rows });
     }
