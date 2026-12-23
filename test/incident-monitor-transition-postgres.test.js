@@ -18,7 +18,7 @@ const url = process.env.TEST_DATABASE_URL;
 const root = path.join(__dirname, '..');
 
 test('incident lifecycle with the real monitor interval, two processes and no Dashboard', {
-  skip: !url && 'isolated PostgreSQL required', timeout: 125000,
+  skip: !url && 'isolated PostgreSQL required', timeout: 155000,
 }, async () => {
   assert.ok(['127.0.0.1', 'localhost', '::1'].includes(new URL(url).hostname));
   const admin = new Pool({connectionString: url});
@@ -103,14 +103,36 @@ test('incident lifecycle with the real monitor interval, two processes and no Da
     const observedCommitLagMs = visibleAt - target.due_at;
     assert.ok(capturedLagMs>=0 && observedCommitLagMs>=capturedLagMs && observedCommitLagMs<=MONITOR_MS+5000);
     assert.equal((await current()).resolved_time,null);
+    const waitForCompletedCycle = async (after, timeout) => {
+      const deadline = Date.now() + timeout;
+      while (Date.now() < deadline) {
+        const {rows:[runtime]} = await pool.query('SELECT last_success_at, last_work FROM guard_operational_runtime');
+        if (runtime.last_success_at > after) return runtime;
+        await delay(100);
+      }
+      assert.fail('No completed monitor cycle after ' + after.toISOString());
+    };
+    // The incident write commits before the rest of reconciliation. A visible
+    // status is not a completion signal for that cycle or the next one.
+    const transitionCycle = await waitForCompletedCycle(new Date(+timed[0].captured_at-1), 10000);
+    // Both replicas can finish near the same timer tick. Wait for a cycle
+    // from the following tick rather than another completion in this one.
+    const followingTick = new Date(+timed[0].captured_at+MONITOR_MS-5000);
+    const nextCycle = await waitForCompletedCycle(followingTick, MONITOR_MS+10000);
+    assert.equal(nextCycle.last_work.incidentsAdvanced,0);
+    assert.equal((await evidence()).length,1);
     console.log('INCIDENT_MONITOR_TIMER_EVIDENCE',JSON.stringify({
       monitorIntervalMs:MONITOR_MS,backendProcesses:2,httpRequests:0,capturedLagMs,observedCommitLagMs,transitions:timed.length,
+      firstCompletedCycleAfterTransitionAt:transitionCycle.last_success_at,
+      nextCompletedCycleAt:nextCycle.last_success_at,nextCycleIncidentsAdvanced:nextCycle.last_work.incidentsAdvanced,
     }));
     monitor.stop();
     replica.send('stop');
     assert.deepEqual(await replicaExit,[0,null]);
-    assert.equal((await monitor.reconcile()).incidentsAdvanced,0);
-    assert.equal((await evidence()).length,1);
+    const idleDeadline = Date.now() + 10000;
+    while ((pool.waitingCount || pool.idleCount !== pool.totalCount) && Date.now() < idleDeadline) await delay(20);
+    assert.equal(pool.waitingCount,0,'local monitor has no pending connection');
+    assert.equal(pool.idleCount,pool.totalCount,'local monitor has released its connection');
     await email.run();
     assert.equal(deliveries.length,1);
 
