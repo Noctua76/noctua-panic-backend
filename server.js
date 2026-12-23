@@ -43,7 +43,7 @@ const {
   generateRandomPatrolsForCurrentLocalDay,
 } = require("./patrol/random-patrols");
 const { PATROL_TIMING } = require("./patrol/lifecycle");
-const { PATROL_SITES_SQL, MISSED_PATROLS_SQL, COMPLETED_PATROLS_SQL, PATROL_TYPE_LABELS } = require("./patrol/dashboard-occurrences");
+const { PATROL_SITES_SQL, SUPERVISOR_PENDING_PATROLS_SQL, MISSED_PATROLS_SQL, COMPLETED_PATROLS_SQL, PATROL_TYPE_LABELS } = require("./patrol/dashboard-occurrences");
 const { createPatrolScanLocation } = require("./patrol/scan-location");
 const patrolScanLocation = createPatrolScanLocation({
   pool,
@@ -11639,6 +11639,10 @@ app.get(
 app.get("/patrols/sites", requireAuth, async (req, res) => {
   try {
     const companyId = req.auth.effective_company_id;
+    if (req.query.scope === 'supervisor') {
+      const { rows } = await pool.query(SUPERVISOR_PENDING_PATROLS_SQL, [companyId, null, null, null, null, null]);
+      return res.json({ status: "ok", scope: "supervisor", sites: rows });
+    }
     const { rows } = await pool.query(PATROL_SITES_SQL, [companyId, null, null, null, null, null]);
     const completedById = new Map((await attachCorrectionsToRows(
       pool, rows.flatMap(site => site.completed_patrols),
