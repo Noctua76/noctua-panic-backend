@@ -15,7 +15,7 @@ test('actual monitoring route: RBAC, effective tenant, legacy cards and safe agg
  const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));const url=`http://127.0.0.1:${server.address().port}/incidents/site-monitoring?company_id=999`;
  try{assert.equal((await fetch(url)).status,401);assert.equal((await fetch(url,{headers:{Authorization:'denied'}})).status,403);assert.equal(calls.length,0);
  for(const [identity,expected]of[['one',{active:2,in_progress:3}],['two',{active:0,in_progress:1}],['owner',{active:0,in_progress:1}]]){const r=await fetch(url,{headers:{Authorization:identity}});assert.equal(r.status,200);assert.deepEqual(await r.json(),{status:'ok',cards:[],open_incident_counts:expected});assert.deepEqual(calls.at(-1).params,[identities[identity].effective_company_id]);}
- fail=true;const r=await fetch(url,{headers:{Authorization:'one'}});assert.deepEqual(await r.json(),{status:'ok',cards:[],open_incident_counts:null});assert.deepEqual(messages,['SITE_MONITORING_COUNTS_UNAVAILABLE']);assert.match(calls[0].sql,/SET\s+status = 'in_progress'/);assert.match(calls[0].sql,/i.auto_reset_time <= NOW\(\)/);
+ fail=true;const r=await fetch(url,{headers:{Authorization:'one'}});assert.deepEqual(await r.json(),{status:'ok',cards:[],open_incident_counts:null});assert.deepEqual(messages,['SITE_MONITORING_COUNTS_UNAVAILABLE']);assert.ok(calls.every(({sql})=>!/(?:UPDATE incidents|auto_reset_time)/.test(sql)));
  }finally{await new Promise(r=>server.close(r));}
 });
 test('real PostgreSQL: multiple incidents per site, tenant isolation, transitions and zero',{skip:!process.env.TEST_DATABASE_URL&&'TEST_DATABASE_URL is not configured'},async()=>{

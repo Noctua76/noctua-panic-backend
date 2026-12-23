@@ -37,7 +37,7 @@ test('legacy configuration preserves response keys with accurate protected value
   assert.deepEqual(data.notifications, { desktop_alerts: 'Disabled', sound_alerts: 'Disabled', push_notifications: 'Unknown' });
   assert.equal(data.guard_sessions.heartbeat, '30 sec');
 });
-test('execution literals remain exactly equivalent, AI disclosure boundary and Site Monitoring are unchanged', () => {
+test('execution literals remain exactly equivalent, AI disclosure and automatic transition execution sources', () => {
   const s = fs.readFileSync('server.js','utf8');
   assert.match(s,/model: AI_MODEL/);
   assert.match(s,/INTERVAL '\$\{INCIDENT_RULES.activeToInProgressMinutes\} minutes'/);
@@ -46,7 +46,9 @@ test('execution literals remain exactly equivalent, AI disclosure boundary and S
   assert.equal(AI_MODEL, 'gpt-4.1-mini');
   assert.match(s,/if \(message !== permittedEvent\) return res.status\(422\)/);
   assert.match(s,/processIncidentLog\(permittedEvent\)/);
-  assert.match(s,/i.auto_reset_time <= NOW\(\)/);
+  const advance = fs.readFileSync('operations/incident-transitions.js','utf8');
+  assert.match(advance,/i.auto_reset_time <= statement_timestamp\(\)/);
+  assert.match(s,/guardOperationalService.start\(\)/);
   assert.match(s,/app.get\("\/settings\/config", requireAuth,/);
 });
 test('authenticated read-only router enforces RBAC, effective tenant scope, cache policy and unsupported mutations', async () => {
